@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hella</title>
+<style>
+  /* Tokens extraídos do DeepSeek Harness (ui-theme/design-platform.css, tema dark)
+     + geometria de ui-sidebar/SidebarRoot.module.css e ui-workspace/rows. */
+  :root{
+    --sidebar-fill: rgb(27,27,28);            /* neutral-bluish-900 */
+    --label-primary: rgb(249,250,251);        /* neutral-bluish-50 */
+    --label-secondary: rgb(207,211,214);      /* neutral-bluish-300 */
+    --label-tertiary: rgb(173,178,184);       /* neutral-bluish-400 */
+    --label-caption: rgb(129,133,140);        /* neutral-bluish-600 */
+    --hover: rgba(255,255,255,.08);           /* interactive-bg-hover */
+    --active: rgba(255,255,255,.14);          /* interactive-bg-active */
+    --elevated: rgb(67,69,74);                /* neutral-bluish-750 */
+    --elevated-hover: rgb(53,54,56);          /* neutral-bluish-800 */
+    --border-l3: rgba(255,255,255,.16);
+    --border-l1: rgba(255,255,255,.06);
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --halo: rgb(247,173,49);                  /* amber-400: acento Hella */
+    --ease: cubic-bezier(.4,0,.2,1);
+    --inline-padding: 8px;
+    --row-padding: 12px;
+    --label-gap: 6px;
+    --paint-inset: 3px;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    width:280px; max-width:280px; overflow-x:hidden;
+    background:var(--sidebar-fill); color:var(--label-primary);
+    font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased; user-select:none;
+    display:flex; flex-direction:column;
+    padding:6px var(--inline-padding);
+    border-right:1px solid var(--border-l1);
+  }
+  button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;text-align:left}
+  svg{flex:none;display:block}
+  .scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:transparent transparent}
+  .scroll:hover{scrollbar-color:rgb(84,85,87) transparent}
+  .scroll::-webkit-scrollbar{width:5px}
+  .scroll::-webkit-scrollbar-thumb{background:transparent;border-radius:99px}
+  .scroll:hover::-webkit-scrollbar-thumb{background:rgb(84,85,87)}
+
+  /* logoRow: 60px, padding 8px 0 8px 8px (SidebarRoot) */
+  .logo-row{flex:none;display:flex;align-items:center;gap:8px;height:60px;padding:8px 0 8px 8px;overflow:hidden}
+  .brand{flex:1;min-width:0;display:inline-flex;align-items:center;gap:5px;height:24px;overflow:hidden}
+  .brand img{width:24px;height:24px;border-radius:6px;flex:none}
+  .brand-name{display:inline-flex;align-items:center;gap:6px;height:24px;font-size:18px;font-weight:600;line-height:24px;letter-spacing:.04em;white-space:nowrap}
+  .brand-name .halo{color:var(--halo);font-size:11px;letter-spacing:0}
+  .icon-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:var(--radius-sm);color:var(--label-secondary);transition:background-color .1s var(--ease)}
+  .icon-btn:hover{background:var(--hover);color:var(--label-primary)}
+
+  /* newSession: barra 38px, radius 12, borda .5px, fill elevado (SidebarRoot) */
+  .new-row{flex:none;display:flex;align-items:center;gap:6px;margin:0 4px 6px}
+  .new-session{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;gap:6px;height:38px;padding:8px 12px;
+    border:.5px solid var(--border-l3);border-radius:var(--radius-md);background:var(--elevated);
+    font-size:14px;font-weight:500;line-height:22px;overflow:hidden;position:relative;
+    transition:background-color .2s var(--ease)}
+  .new-session:hover{background:var(--elevated-hover)}
+  .new-session .shortcut{position:absolute;right:12px;opacity:0;font-weight:400;font-size:12px;color:var(--label-tertiary);transition:opacity .1s var(--ease)}
+  .new-session:hover .shortcut{opacity:1}
+
+  /* panelList/panelRow: gap 2, min-height 32, radius 12, paint inset 3 (SidebarRoot) */
+  .panel-list{display:flex;flex-direction:column;gap:2px;margin-bottom:8px}
+  .panel-row{display:flex;align-items:center;gap:var(--label-gap);min-height:32px;
+    padding:5px calc(var(--row-padding) - var(--paint-inset));
+    border-inline:var(--paint-inset) solid transparent;background-clip:padding-box;
+    border-radius:var(--radius-md);line-height:22px;width:100%}
+  .panel-row:hover{background-color:var(--hover)}
+  .panel-row.active{background-color:var(--hover)}
+  .slot{flex:none;width:16px;height:20px;display:inline-flex;align-items:center;justify-content:center;color:var(--label-tertiary)}
+  .row-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:20px}
+  .badge{margin-left:auto;flex:none;background:var(--hover);color:var(--label-tertiary);
+    border-radius:99px;padding:1px 7px;font-size:10px;font-weight:600;line-height:16px}
+
+  /* sectionHeader: 36px, label tertiary (WorkspaceBrowser) */
+  .section-header{display:flex;align-items:center;gap:4px;height:36px;
+    padding-left:var(--row-padding);padding-right:1px;color:var(--label-tertiary)}
+  .section-label{font-size:13px;font-weight:500;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .section-header .icon-btn{width:28px;height:28px;margin-left:auto}
+  .section-header .icon-btn + .icon-btn{margin-left:0}
+
+  /* projectRow/sessionRow: 32px, radius 12, título 14/20 (Rows.module.css) */
+  .row{display:flex;align-items:center;gap:var(--label-gap);height:32px;width:100%;
+    padding:0 8px;padding-inline-start:calc(var(--row-padding) - var(--paint-inset));
+    border-inline:var(--paint-inset) solid transparent;background-clip:padding-box;
+    border-radius:var(--radius-md);color:var(--label-primary)}
+  .row:hover{background-color:var(--hover)}
+  .row.selected{background-color:var(--hover)}
+  .row .chev{display:none;color:var(--label-tertiary)}
+  .row:hover .chev{display:inline-flex}
+  .row:hover .folder{display:none}
+  .row .time{margin-left:auto;flex:none;color:var(--label-caption);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums}
+  .session .row-title{margin:0 12px 0 var(--label-gap)}
+  .session .time{margin-left:0}
+  .indent{padding-inline-start:calc(var(--row-padding) - var(--paint-inset) + 16px)}
+
+
+  /* footArea: ações acima do rodapé de usuário (SidebarRoot) */
+  .foot{flex:none;display:flex;flex-direction:column;padding-top:6px}
+  .user{display:flex;align-items:center;gap:8px;min-height:40px;width:100%;
+    padding:5px calc(var(--row-padding) - var(--paint-inset));
+    border-inline:var(--paint-inset) solid transparent;background-clip:padding-box;border-radius:var(--radius-md)}
+  .user:hover{background-color:var(--hover)}
+  .avatar{flex:none;width:24px;height:24px;border-radius:99px;background:rgb(179,64,47);color:#fff;
+    display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:600}
+  .user-name{font-size:14px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .user-name .sep{color:var(--label-caption)}
+  .user .chev{margin-left:auto;color:var(--label-caption)}
+  :focus-visible{outline:2px solid rgb(122,170,255);outline-offset:-2px}
+</style>
+</head>
+<body>
+
+  <!-- logoRow -->
+  <div class="logo-row">
+    <button class="brand" data-nav="new" title="Nova sessão">
+      <img src="hella.png" alt="">
+      <span class="brand-name">Hella <span class="halo">◯</span></span>
+    </button>
+    <button class="icon-btn" data-nav="collapse" title="Recolher painel" aria-label="Recolher painel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3">
+        <rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="M5.5 2.5v11"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- newSession -->
+  <div class="new-row">
+    <button class="new-session" data-nav="new">
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <path d="M7 2v10M2 7h10"/>
+      </svg>
+      <span>Criar</span>
+      <span class="shortcut">Ctrl+N</span>
+    </button>
+  </div>
+
+  <div class="scroll">
+    <!-- panelList -->
+    <nav class="panel-list" aria-label="Painéis">
+      <button class="panel-row" data-nav="search">
+        <span class="slot"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg></span>
+        <span class="row-title">Procurar</span>
+      </button>
+      <button class="panel-row" data-nav="library">
+        <span class="slot"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3 2.5h3v11H3zM7 2.5h3v11H7zM11.6 3.2l2.9.8-2.7 10.4-2.9-.8z"/></svg></span>
+        <span class="row-title">Sua biblioteca</span>
+      </button>
+      <button class="panel-row" data-nav="plugins">
+        <span class="slot"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M6 2v3M10 2v3M4 5h8v3a4 4 0 0 1-8 0zM8 12v2"/></svg></span>
+        <span class="row-title">Plugins</span>
+        <span class="badge">Beta</span>
+      </button>
+    </nav>
+
+    <!-- Projetos (workspaces) -->
+    <div class="section-header">
+      <span class="section-label">Projetos</span>
+      <button class="icon-btn" data-nav="project-new" title="Novo projeto" aria-label="Novo projeto">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M7 2v10M2 7h10"/></svg>
+      </button>
+    </div>
+    <div id="projects"></div>
+
+    <!-- Conversas (sessões) -->
+    <div class="section-header">
+      <span class="section-label">HELLA</span>
+      <button class="icon-btn" data-nav="search" title="Procurar conversa" aria-label="Procurar conversa">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>
+      </button>
+    </div>
+    <div id="sessions"></div>
+
+  </div>
+
+  <!-- footArea -->
+  <div class="foot">
+    <button class="panel-row" data-nav="settings">
+      <span class="slot"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.6 3.6l1.4 1.4M11 11l1.4 1.4M12.4 3.6 11 5M5 11l-1.4 1.4"/></svg></span>
+      <span class="row-title">Configurações</span>
+    </button>
+    <button class="user" data-nav="account">
+      <span class="avatar">R</span>
+      <span class="user-name">Você <span class="sep">·</span> Muse</span>
+      <svg class="chev" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="m4 5.5 3 3 3-3"/></svg>
+    </button>
+  </div>
+
+<script>
+  var FOLDER = '<span class="slot folder"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h3l1.6 2H13a1.2 1.2 0 0 1 1.2 1.2v5.6A1.2 1.2 0 0 1 13 13H3a1.2 1.2 0 0 1-1.2-1.2z"/></svg></span>'
+    + '<span class="slot chev"><svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><path d="M4 2.5v7l5-3.5z"/></svg></span>';
+
+  var PROJECTS = [
+    { target: 'project:meu-projeto',  title: 'Meu Projeto' },
+    { target: 'project:projeto-b',     title: 'Projeto B' },
+    { target: 'project:automacao',     title: 'Automação' }
+  ];
+  var SESSIONS = [
+    { target: 'chat:principal',   title: 'Conversa principal', time: 'agora', selected: true },
+    { target: 'chat:linux',       title: 'Configurar o ambiente Linux' },
+    { target: 'chat:instagram',   title: 'Instagram · Meu Projeto' },
+    { target: 'chat:celular',     title: 'Espelhar a tela do celular' },
+    { target: 'chat:ferramentas', title: 'Ferramentas no Linux' },
+    { target: 'chat:ideias',      title: 'Ideias soltas' },
+    { target: 'chat:whatsapp',    title: 'WhatsApp' }
+  ];
+
+  function esc(s){ return s.replace(/[&<>"]/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+  document.getElementById('projects').innerHTML = PROJECTS.map(function(p){
+    return '<button class="row" data-nav="' + esc(p.target) + '">' + FOLDER
+      + '<span class="row-title">' + esc(p.title) + '</span></button>';
+  }).join('');
+
+  document.getElementById('sessions').innerHTML = SESSIONS.map(function(s){
+    return '<button class="row session' + (s.selected ? ' selected' : '')
+      + '" data-nav="' + esc(s.target) + '">'
+      + '<span class="row-title">' + esc(s.title) + '</span>'
+      + (s.time ? '<span class="time">' + esc(s.time) + '</span>' : '')
+      + '</button>';
+  }).join('');
+
+  function nav(target){
+    var msg = { type: 'nav', target: target };
+    var handler = window.webkit && window.webkit.messageHandlers
+      && window.webkit.messageHandlers.hella;
+    if (handler) handler.postMessage(msg);
+    else console.log('[hella nav]', JSON.stringify(msg));
+  }
+
+  document.addEventListener('click', function(ev){
+    var el = ev.target.closest('[data-nav]');
+    if (!el) return;
+    var target = el.getAttribute('data-nav');
+    if (target.indexOf('chat:') === 0 || target.indexOf('project:') === 0){
+      document.querySelectorAll('.row.selected').forEach(function(r){
+        r.classList.remove('selected'); });
+      el.classList.add('selected');
+    }
+    nav(target);
+  });
+
+  document.addEventListener('keydown', function(ev){
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'n'){
+      ev.preventDefault(); nav('new');
+    }
+  });
+
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+ui-state.json
+a2a-token
+.env
+rust-core/target/
