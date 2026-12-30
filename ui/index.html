@@ -101,6 +101,19 @@
   .session .time{margin-left:0}
   .indent{padding-inline-start:calc(var(--row-padding) - var(--paint-inset) + 16px)}
 
+  /* farm card: discreto, mesmo vocabulário de superfícies do dsh */
+  .farm{margin:6px 4px 2px;padding:10px 12px;border:.5px solid var(--border-l1);
+    border-radius:var(--radius-md);background:rgba(255,255,255,.03)}
+  .farm-head{display:flex;align-items:center;gap:7px}
+  .dot{width:7px;height:7px;border-radius:99px;background:var(--label-caption);flex:none}
+  .dot.on{background:rgb(34,197,94)}
+  .dot.off{background:rgb(242,90,90)}
+  .dot.frozen{background:rgb(245,158,11)}
+  .farm-title{font-size:13px;font-weight:500;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .farm-line{color:var(--label-tertiary);font-size:12px;line-height:17px;margin-top:2px}
+  .ram-track{height:3px;border-radius:99px;background:rgba(255,255,255,.10);margin-top:9px;overflow:hidden}
+  .ram-fill{height:100%;width:0;border-radius:99px;background:var(--label-caption);transition:width .3s var(--ease)}
+  .ram-text{color:var(--label-caption);font-size:11px;line-height:16px;margin-top:5px;font-variant-numeric:tabular-nums}
 
   /* footArea: ações acima do rodapé de usuário (SidebarRoot) */
   .foot{flex:none;display:flex;flex-direction:column;padding-top:6px}
@@ -178,6 +191,23 @@
     </div>
     <div id="sessions"></div>
 
+    <!-- Farm -->
+    <div class="section-header">
+      <span class="section-label">Farm · app Android AFK</span>
+    </div>
+    <div class="farm" id="farm-card">
+      <div class="farm-head">
+        <span class="dot" id="farm-dot"></span>
+        <span class="farm-title" id="farm-title">verificando…</span>
+      </div>
+      <div class="farm-line" id="farm-line">status do Android AFK</div>
+      <div class="ram-track"><div class="ram-fill" id="farm-ram-fill"></div></div>
+      <div class="ram-text" id="farm-ram-text"></div>
+    </div>
+    <button class="row" data-nav="open-game">
+      <span class="slot"><svg width="13" height="13" viewBox="0 0 14 14" fill="currentColor"><path d="M4 2.5v9l7-4.5z"/></svg></span>
+      <span class="row-title">Abrir o jogo</span>
+    </button>
   </div>
 
   <!-- footArea -->
@@ -188,7 +218,7 @@
     </button>
     <button class="user" data-nav="account">
       <span class="avatar">R</span>
-      <span class="user-name">Você <span class="sep">·</span> Muse</span>
+      <span class="user-name">Usuário <span class="sep">·</span> Muse</span>
       <svg class="chev" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="m4 5.5 3 3 3-3"/></svg>
     </button>
   </div>
@@ -198,18 +228,13 @@
     + '<span class="slot chev"><svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor"><path d="M4 2.5v7l5-3.5z"/></svg></span>';
 
   var PROJECTS = [
-    { target: 'project:meu-projeto',  title: 'Meu Projeto' },
-    { target: 'project:projeto-b',     title: 'Projeto B' },
-    { target: 'project:automacao',     title: 'Automação' }
+    { target: 'project:exemplo',  title: 'Projeto de exemplo' },
+    { target: 'project:estudos',  title: 'Estudos' }
   ];
   var SESSIONS = [
-    { target: 'chat:principal',   title: 'Conversa principal', time: 'agora', selected: true },
-    { target: 'chat:linux',       title: 'Configurar o ambiente Linux' },
-    { target: 'chat:instagram',   title: 'Instagram · Meu Projeto' },
-    { target: 'chat:celular',     title: 'Espelhar a tela do celular' },
-    { target: 'chat:ferramentas', title: 'Ferramentas no Linux' },
-    { target: 'chat:ideias',      title: 'Ideias soltas' },
-    { target: 'chat:whatsapp',    title: 'WhatsApp' }
+    { target: 'chat:principal', title: 'Conversa principal', time: 'agora', selected: true },
+    { target: 'chat:semana',    title: 'Planejar a semana' },
+    { target: 'chat:documento', title: 'Revisar um documento' }
   ];
 
   function esc(s){ return s.replace(/[&<>"]/g, function(c){
@@ -254,6 +279,19 @@
     }
   });
 
+  /* GTK chama: window.setFarmStatus({state:'on|off|frozen', title, line, ramFrac, ramText}) */
+  window.setFarmStatus = function(s){
+    s = s || {};
+    var dot = document.getElementById('farm-dot');
+    dot.className = 'dot' + (s.state ? ' ' + s.state : '');
+    if (s.title != null) document.getElementById('farm-title').textContent = s.title;
+    if (s.line  != null) document.getElementById('farm-line').textContent  = s.line;
+    if (s.ramText != null) document.getElementById('farm-ram-text').textContent = s.ramText;
+    if (typeof s.ramFrac === 'number'){
+      var f = Math.max(0, Math.min(1, s.ramFrac));
+      document.getElementById('farm-ram-fill').style.width = (f * 100).toFixed(1) + '%';
+    }
+  };
 </script>
 </body>
 </html>

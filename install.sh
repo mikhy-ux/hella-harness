@@ -3,10 +3,15 @@
 set -eu
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="$HOME/.local/share/hella-app"
-mkdir -p "$DEST/ui" "$HOME/.local/bin" "$HOME/.local/share/applications"
+mkdir -p "$DEST/ui" "$DEST/gate" "$DEST/skills" "$DEST/docs" "$HOME/.local/bin" \
+  "$HOME/.local/share/applications"
 cp "$SRC"/*.py "$DEST/"
 cp "$SRC/ui/full.html" "$SRC/ui/index.html" "$DEST/ui/"
 cp "$SRC/ui/hella.png" "$DEST/ui/" 2>/dev/null || true  # ícone opcional
+cp "$SRC"/gate/*.py "$DEST/gate/"
+cp -R "$SRC/skills/." "$DEST/skills/"
+cp -R "$SRC/docs/." "$DEST/docs/"
+find "$DEST" -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
 cat > "$HOME/.local/bin/hella" <<EOF
 #!/bin/sh
 exec python3 "$DEST/hella.py" "\$@"

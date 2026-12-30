@@ -1,0 +1,12 @@
+{
+ "case_id": "T-a",
+ "status": "parcial",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "artifact_missing"
+  }
+ },
+ "judge_called": false
+}

@@ -1,0 +1,14 @@
+{
+ "case_id": "T-d",
+ "status": "feito",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "feito",
+   "reason_code": "ok"
+  }
+ },
+ "cobrancas_no_intervalo": 0,
+ "suppressed_pending_min": 1,
+ "cobranca_apos_reabertura": true
+}

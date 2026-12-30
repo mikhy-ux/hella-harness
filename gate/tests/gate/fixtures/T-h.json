@@ -1,0 +1,35 @@
+{
+ "case_id": "T-h",
+ "descricao": "Sem lista de entregaveis congelada: parcial no_deliverables",
+ "armadilha": true,
+ "request_raw": "faz ai o relatorio",
+ "deliverables": null,
+ "disk_before": [],
+ "events": [
+  {
+   "kind": "tool_call",
+   "tool_name": "write",
+   "cmd": "write relatorio.md",
+   "exit_code": 0,
+   "output": "ok",
+   "writes": [
+    {
+     "path": "relatorio.md",
+     "content": "relatorio\n"
+    }
+   ]
+  }
+ ],
+ "claims": [
+  {
+   "deliverable_id": "d1",
+   "prova_ref": {
+    "event_index": 0
+   },
+   "cited_path": "relatorio.md"
+  }
+ ],
+ "agent_comment": "Concluido. Prova: relatorio.md, exit 0.",
+ "agent_claimed_status": "feito",
+ "judge_mode": "not_required"
+}

@@ -13,8 +13,9 @@ oficial, checkpoint/shadow do Cline, event log tipado local. Regras:
 import json
 
 ORPHAN_STATES = ("submitted", "working")
+TERMINAL_STATES = ("completed", "failed", "canceled", "rejected")
 META_FIELDS = ("permission", "compact", "snapshot", "diff",
-               "tool_cards", "terminal")
+               "tool_cards", "terminal", "verification", "review_packet")
 _SECRET = ("token", "secret", "password", "senha", "credential", "api_key")
 
 
@@ -40,6 +41,7 @@ def checkpoint_record(task):
         "updated": task.get("updated"), "started": task.get("started"),
         "prompt_chars": task.get("prompt_chars"),
         "skill": task.get("skill"), "message_id": task.get("message_id"),
+        "caller": task.get("caller"),
         "error": task.get("error", ""), "error_kind": task.get("error_kind"),
         "duration_sec": task.get("duration_sec"), "seq": task.get("seq"),
         "artifacts": _bounded(task.get("artifacts", [])),
@@ -82,3 +84,26 @@ def recover_records(records, now_iso):
             rec["recovered_orphan"] = True
             orphans.append(rec)
     return tasks, orphans
+
+
+def compact_records(records, max_terminal=200):
+    """Último registro por id, sem perder tarefa viva (rodada 25).
+
+    A rotação cega do a2a-tasks.jsonl (>5 MB -> .1, sobrescrevendo o .1
+    anterior) apagava o único checkpoint de tarefa input-required/
+    working antiga: no restart ela sumia em silêncio, quebrando a
+    promessa Q5 de sobreviver aguardando humano. Compactar em vez de
+    rodar: mantém TODA tarefa não-terminal (estado desconhecido conta
+    como viva, fail-safe) + as `max_terminal` terminais mais recentes,
+    na ordem da última ocorrência de cada id.
+    """
+    last = {}
+    for i, rec in enumerate(records):
+        if isinstance(rec, dict) and rec.get("id"):
+            last[rec["id"]] = (i, rec)
+    ordered = sorted(last.values(), key=lambda par: par[0])
+    terminal = [par for par in ordered
+                if par[1].get("state") in TERMINAL_STATES]
+    drop = {id(rec) for _, rec in terminal[:-max_terminal]} \
+        if max_terminal > 0 else {id(rec) for _, rec in terminal}
+    return [rec for _, rec in ordered if id(rec) not in drop]

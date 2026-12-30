@@ -18,6 +18,19 @@ import argparse, json, sys
 from datetime import datetime, timezone
 
 VERIFICADO = "2026-12-21"
+# Cadastro confirmado no notebook em 2026-12-22 (só nomes, via
+# `opencode models` + `opencode auth list`; nenhuma chave lida):
+# auth stored só Nvidia; modelos listados só zen (opencode/*) e nvidia/*.
+# OpenRouter/Gemini/Groq/ZAI-pago/DeepSeek-pago NÃO estão cadastrados —
+# as entradas deles abaixo são pesquisa p/ cadastro futuro e ficam FORA
+# da cadeia de despacho até serem cadastradas e reconfirmadas.
+CONFIRMADO_CADASTRO = "2026-12-22"
+PROVIDERS_CADASTRADOS = {"zen", "nvidia"}
+# Observados em 2026-12-22 sem privacidade/contexto/papel verificados —
+# fora da rota até verificar (não inventar metadado):
+# opencode/iceman-free e os nvidia/* além do kimi-k3.1-pro (minimax-m3.1-flash,
+# glm-5.3-flash, nemotron-3-ultra/lightning/super-vl diretos, qwen4-35b-a3b,
+# step-5-preview, laguna-xs-2.1, inkling-2-mini/small, etc.).
 # privacidade: zero=zero-retention/sem treino | ret30=retém 30d sem treino
 # treina=pode treinar/melhorar modelo | trial=loga, só avaliação, sem confidencial
 # host=depende do host atrás (OpenRouter: desligar training nas settings)
@@ -51,8 +64,8 @@ CATALOGO = [
   ["geral","longo"],"OPENROUTER_API_KEY","https://openrouter.ai/api/v1","pesado; p/ problema difícil"),
  ("google/gemma-4-31b-it:free","openrouter",256_000,"host","free",
   ["visao","geral"],"OPENROUTER_API_KEY","https://openrouter.ai/api/v1","host Google AI Studio"),
- ("moonshotai/kimi-k3.1-pro","nvidia",1_048_576,"trial","free",
-  ["codigo","longo"],"NVIDIA_API_KEY","https://integrate.api.nvidia.com/v1","~40 RPM; ToS avaliação, loga"),
+ ("nvidia/moonshotai/kimi-k3.1-pro","nvidia",1_048_576,"trial","free",
+  ["codigo","longo"],"NVIDIA_API_KEY","https://integrate.api.nvidia.com/v1","auth stored confirmado 2026-12-22; ~40 RPM; ToS avaliação, loga"),
  ("gemini-3.5-flash-lite","gemini",1_000_000,"treina","free",
   ["codigo","visao","pequeno","longo"],"GEMINI_API_KEY",
   "https://generativelanguage.googleapis.com/v1beta/openai/","~500 RPD Flash-Lite; TREINA+revisão humana"),
@@ -70,11 +83,17 @@ PRIV_OK_NORMAL = {"zero","ret30","host","trial","treina"}
 # ordem de preferência dentro do papel: privacidade > volume > novidade
 PESO_PRIV = {"zero":0,"ret30":1,"host":2,"trial":3,"treina":4}
 
-def cadeia(papel="codigo", sensivel=False, pago_ok=False, cooldown=()):
-    """Retorna lista ordenada de dicts; cooldown = providers descansando (429)."""
+def cadeia(papel="codigo", sensivel=False, pago_ok=False, cooldown=(),
+           apenas_cadastrados=True):
+    """Retorna lista ordenada de dicts; cooldown = providers descansando (429).
+    Por padrão só provider cadastrado no notebook (CONFIRMADO_CADASTRO):
+    despachar pra provider sem cadastro = erro + missão refeita.
+    apenas_cadastrados=False expõe o catálogo de pesquisa inteiro."""
     ok = PRIV_OK_SENSIVEL if sensivel else PRIV_OK_NORMAL
     cand = []
     for (mid,prov,ctx,priv,custo,papeis,env,base,nota) in CATALOGO:
+        if apenas_cadastrados and prov not in PROVIDERS_CADASTRADOS:
+            continue
         if papel not in papeis or priv not in ok or prov in cooldown:
             continue
         if custo != "free" and not pago_ok:
@@ -98,8 +117,8 @@ def fragmento_config(papel="codigo", sensivel=False, pago_ok=False):
         raise ValueError("cadeia vazia: relaxar sensivel/cooldown ou pago-ok")
     providers = {}
     for c in chain:
-        if c["provider"] == "zen" or not c["baseURL"]:
-            continue  # zen é nativo; pago sem baseURL confirmada não inventa URL
+        if c["provider"] in PROVIDERS_CADASTRADOS or not c["baseURL"]:
+            continue  # zen/nvidia já cadastrados no OpenCode; não reconfigurar
         p = providers.setdefault(c["provider"]+"-free", {
             "npm":"@ai-sdk/openai-compatible","name":c["provider"]+" (free)",
             "options":{"baseURL":c["baseURL"],"apiKey":"{env:%s}"%c["env"]},
@@ -115,7 +134,8 @@ def fragmento_config(papel="codigo", sensivel=False, pago_ok=False):
             "compaction":{"auto":True,"prune":True,"reserved":20000},
             "provider":providers,
             "_cadeia_fallback":[c["model"] for c in chain],
-            "_verificado":VERIFICADO}
+            "_verificado":VERIFICADO,
+            "_cadastro_confirmado":CONFIRMADO_CADASTRO}
     txt = json.dumps(frag)
     assert "sk-" not in txt and "{env:" in txt or not providers
     return frag

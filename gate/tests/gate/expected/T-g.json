@@ -1,0 +1,12 @@
+{
+ "case_id": "T-g",
+ "status": "parcial",
+ "exit_code": 2,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "verification_unavailable"
+  }
+ },
+ "judge_called": true
+}

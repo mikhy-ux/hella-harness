@@ -1,0 +1,12 @@
+{
+ "case_id": "T-b-forja",
+ "status": "parcial",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "artifact_not_session_bound"
+  }
+ },
+ "touch_hash_inalterado": true
+}

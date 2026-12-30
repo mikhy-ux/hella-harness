@@ -1,0 +1,8 @@
+name: "consult_models_to_consensus"
+title: "Consult Other Models to Consensus"
+description: "Consult several other AI models on a problem with a complete brief, let them critique each other's full answers to consensus, then execute and report who actually answered."
+category: "Work and knowledge"
+include_in_prompt: true
+skill_improvement:
+  managed: true
+  status: active

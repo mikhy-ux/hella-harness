@@ -1,0 +1,16 @@
+{
+ "case_id": "T-e2",
+ "status": "feito",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "feito",
+   "reason_code": "ok"
+  },
+  "d2": {
+   "status": "feito",
+   "reason_code": "ok"
+  }
+ },
+ "receipt_present": true
+}

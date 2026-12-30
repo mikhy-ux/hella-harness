@@ -1,0 +1,11 @@
+{
+ "case_id": "T-b2",
+ "status": "feito",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "feito",
+   "reason_code": "ok"
+  }
+ }
+}

@@ -1,0 +1,11 @@
+{
+ "case_id": "T-f",
+ "status": "parcial",
+ "exit_code": 3,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "ledger_tampered"
+  }
+ }
+}

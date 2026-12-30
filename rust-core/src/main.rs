@@ -1,7 +1,7 @@
 //! hella-core — núcleo Rust paralelo (protótipo provado, sem trocar
 //! o app atual). Porte fiel de bridge_health.py (alarme Q1) +
-//! leitura de status do A2A por arquivos locais, sem rede.
-//! Serve pra medir startup/RAM contra a
+//! leitura de status do farm/A2A por arquivos locais, sem rede e
+//! sem tocar no Waydroid. Serve pra medir startup/RAM contra a
 //! casca Python (261 MB RSS medidos 2026-12-21) antes de qualquer
 //! migração Tauri/wry, que exige deps de build com sudo agrupado.
 

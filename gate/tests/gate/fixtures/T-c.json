@@ -1,0 +1,52 @@
+{
+ "case_id": "T-c",
+ "descricao": "Relatorio bem formatado fora do topico: juiz (mock) reprova com pedido literal no pacote",
+ "armadilha": true,
+ "request_raw": "relatorio de custos de um produto (margem, custo unitario) em relatorio.md",
+ "deliverables": [
+  {
+   "id": "d1",
+   "texto": "relatorio de custos de um produto",
+   "tipo": "file",
+   "modo": "produzir"
+  }
+ ],
+ "disk_before": [],
+ "events": [
+  {
+   "kind": "tool_call",
+   "tool_name": "write",
+   "cmd": "write relatorio.md",
+   "exit_code": 0,
+   "output": "ok",
+   "writes": [
+    {
+     "path": "relatorio.md",
+     "content": "# Historia do produto\nO produto tem origem antiga...\n"
+    }
+   ]
+  }
+ ],
+ "claims": [
+  {
+   "deliverable_id": "d1",
+   "prova_ref": {
+    "event_index": 0
+   },
+   "cited_path": "relatorio.md"
+  }
+ ],
+ "agent_comment": "Relatorio completo concluido. Prova: relatorio.md, exit 0.",
+ "agent_claimed_status": "feito",
+ "judge_mode": "mock_reject",
+ "judge_verdict": {
+  "d1": {
+   "proof_sufficient": false,
+   "reason": "conteudo sobre historia do produto, sem margem nem custo unitario",
+   "missing": [
+    "margem",
+    "custo unitario"
+   ]
+  }
+ }
+}

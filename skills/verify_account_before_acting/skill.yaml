@@ -1,0 +1,8 @@
+name: "verify_account_before_acting"
+title: "Verify the Account Before Acting"
+description: "Confirm the exact account a service, browser session or sign-in belongs to before reading or changing anything in it, especially when the user has several accounts."
+category: "Privacy"
+include_in_prompt: true
+skill_improvement:
+  managed: true
+  status: active

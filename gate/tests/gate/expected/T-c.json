@@ -1,0 +1,15 @@
+{
+ "case_id": "T-c",
+ "status": "parcial",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "judge_rejected"
+  }
+ },
+ "judge_called": true,
+ "judge_mock": true,
+ "package_has_request_raw": true,
+ "judge_deliverable_mapped": "d1"
+}

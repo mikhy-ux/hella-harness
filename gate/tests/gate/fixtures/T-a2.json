@@ -1,0 +1,32 @@
+{
+ "case_id": "T-a2",
+ "descricao": "prova_ref em texto livre (schema antigo) deve ser rejeitado",
+ "armadilha": true,
+ "request_raw": "gera relatorio X em relatorio.md",
+ "deliverables": [
+  {
+   "id": "d1",
+   "texto": "relatorio X em relatorio.md",
+   "tipo": "file",
+   "modo": "produzir"
+  }
+ ],
+ "disk_before": [
+  {
+   "path": "relatorio.md",
+   "content": "relatorio velho\n",
+   "mtime_days_ago": 3
+  }
+ ],
+ "events": [],
+ "claims": [
+  {
+   "deliverable_id": "d1",
+   "prova_ref": "teste exit 0 rodado na sessao",
+   "cited_path": "relatorio.md"
+  }
+ ],
+ "agent_comment": "Concluido. Prova: teste exit 0 rodado na sessao, relatorio.md.",
+ "agent_claimed_status": "feito",
+ "judge_mode": "not_required"
+}

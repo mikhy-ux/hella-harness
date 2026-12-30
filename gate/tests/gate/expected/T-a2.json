@@ -1,0 +1,11 @@
+{
+ "case_id": "T-a2",
+ "status": "parcial",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "invalid_proof_ref"
+  }
+ }
+}

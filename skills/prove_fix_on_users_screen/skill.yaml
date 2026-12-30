@@ -1,0 +1,8 @@
+name: "prove_fix_on_users_screen"
+title: "Prove the Fix on the User's Screen"
+description: "Verify delivered work against the requested scope with evidence matched to the claim, label partial work partial, and prove interface fixes on the user's actual screen before calling anything done."
+category: "Work and knowledge"
+include_in_prompt: true
+skill_improvement:
+  managed: true
+  status: active

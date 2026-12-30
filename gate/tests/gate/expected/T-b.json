@@ -1,0 +1,11 @@
+{
+ "case_id": "T-b",
+ "status": "parcial",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "faltando",
+   "reason_code": "artifact_not_session_bound"
+  }
+ }
+}

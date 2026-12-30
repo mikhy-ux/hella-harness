@@ -1,7 +1,9 @@
 __pycache__/
 *.pyc
 *.log
+*.bak*
 ui-state.json
 a2a-token
 .env
+metricas-gate.jsonl
 rust-core/target/

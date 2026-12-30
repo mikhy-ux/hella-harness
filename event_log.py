@@ -129,7 +129,42 @@ def normalize(rec):
     return ev if not validate_event(ev) else None
 
 
-def summarize(records):
+# Rodada 62: leitura do audit linha a linha sem teto -- FIFO travava
+# pra sempre (timeout 124 provado) e linha gigante era carregada
+# inteira. Evento de auditoria real tem poucos KiB; tetos declarados.
+LINHA_MAX_BYTES = 64 * 1024
+TOTAL_MAX_BYTES = 64 * 1024 * 1024
+
+
+def ler_registros(path):
+    """(records, descartadas, erro|None) do audit JSONL sob teto.
+
+    Linha acima do teto/quebrada conta em descartadas (nunca some em
+    silencio); arquivo especial/acima do teto total volta erro com o
+    parcial declarado. Ausente = vazio sem erro (inbox nova).
+    """
+    from leitura_limitada import iter_linhas_limitado
+    records, descartadas = [], 0
+    if not os.path.exists(path):
+        return records, descartadas, None
+    try:
+        for _n, cru in iter_linhas_limitado(path, LINHA_MAX_BYTES,
+                                            TOTAL_MAX_BYTES):
+            if cru is None:
+                descartadas += 1
+                continue
+            if not cru.strip():
+                continue
+            try:
+                records.append(json.loads(cru.decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                descartadas += 1  # linha truncada de crash, contada
+    except (OSError, ValueError) as e:
+        return records, descartadas, str(e)
+    return records, descartadas, None
+
+
+def summarize(records, descartadas=0):
     """Inbox de missões: último evento por tarefa vence."""
     events = [e for e in (normalize(r) for r in records) if e]
     latest = {}
@@ -140,6 +175,7 @@ def summarize(records):
                  if isinstance(t.get("durationSec"), (int, float))]
     return {
         "events": len(events), "tasks": len(tasks),
+        "discardedLines": descartadas,
         "byPhase": dict(Counter(t["phase"] for t in tasks)),
         "byErrorKind": dict(Counter(t["errorKind"] for t in tasks
                                     if t.get("errorKind"))),
@@ -162,14 +198,10 @@ def main(argv):
     path = next((a for a in argv[1:] if not a.startswith("--")),
                 os.path.expanduser(
                     "~/.local/state/hella-app/a2a-audit.jsonl"))
-    records = []
-    if os.path.exists(path):
-        for line in open(path, encoding="utf-8", errors="ignore"):
-            try:
-                records.append(json.loads(line))
-            except ValueError:
-                pass  # linha truncada de crash não derruba a inbox
-    s = summarize(records)
+    records, descartadas, erro = ler_registros(path)
+    s = summarize(records, descartadas)
+    if erro:
+        s["erroLeitura"] = erro
     if "--json" in argv:
         print(json.dumps(s, ensure_ascii=False, indent=2))
     else:
@@ -184,7 +216,12 @@ def main(argv):
         for r in s["recent"]:
             print(f"  {r['ts']} {r['phase']:<16} {r['skill']} "
                   f"{r['errorKind'] or ''} {r['durationSec']}s {r['taskId']}")
-    return 0
+        if descartadas:
+            print(f"  AVISO: {descartadas} linha(s) descartada(s) "
+                  "(quebrada ou acima do teto)")
+        if erro:
+            print(f"  ERRO de leitura (inbox parcial): {erro}")
+    return 1 if erro else 0
 
 
 if __name__ == "__main__":

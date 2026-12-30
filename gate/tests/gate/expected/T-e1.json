@@ -1,0 +1,18 @@
+{
+ "case_id": "T-e1",
+ "status": "parcial",
+ "exit_code": 0,
+ "deliverables": {
+  "d1": {
+   "status": "feito",
+   "reason_code": "ok"
+  },
+  "d2": {
+   "status": "faltando",
+   "reason_code": "no_claim"
+  }
+ },
+ "judge_called": false,
+ "approved_partial": true,
+ "sha_confere": "d1"
+}

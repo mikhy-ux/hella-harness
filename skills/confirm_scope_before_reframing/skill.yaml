@@ -1,0 +1,8 @@
+name: "confirm_scope_before_reframing"
+title: "Confirm Scope Before Reframing"
+description: "Keep the user's stated items, order and names intact, take everything or extensive asks at full scope, and check memory or imported history for currency before narrowing a plan, answering a recall question, or advising from an old setup."
+category: "Work and knowledge"
+include_in_prompt: true
+skill_improvement:
+  managed: true
+  status: active

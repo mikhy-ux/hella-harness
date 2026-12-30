@@ -1,0 +1,8 @@
+name: "audit_package_before_sharing"
+title: "Audit a Package Before Sharing"
+description: "Audit a repo, zip, document or other package for personal residue and secrets before it goes public or to another person, then verify the shared copy."
+category: "Privacy"
+include_in_prompt: true
+skill_improvement:
+  managed: true
+  status: active

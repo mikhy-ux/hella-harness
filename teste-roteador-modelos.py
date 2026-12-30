@@ -14,10 +14,13 @@ assert not any("big-pickle" in x["model"] or "nvidia" in x["provider"]
                or "gemini" in x["provider"] for x in c)
 print("PASS sensivel só zero-retention:", [x["model"] for x in c])
 
-# 2 normal: free antes de pago; pago só com pago_ok
+# 2 normal: free antes de pago; pago do catálogo de pesquisa só entra com
+# pago_ok E fora do filtro de cadastrados (pago não cadastrado não despacha)
 assert all(x["custo"] == "free" for x in rot.cadeia("codigo"))
-assert any(x["custo"] != "free" for x in rot.cadeia("codigo", pago_ok=True))
-print("PASS pago fora sem --pago-ok, dentro com")
+assert all(x["custo"] == "free" for x in rot.cadeia("codigo", pago_ok=True))
+assert any(x["custo"] != "free" for x in rot.cadeia(
+    "codigo", pago_ok=True, apenas_cadastrados=False))
+print("PASS pago fora sem cadastro; pesquisa com pago_ok+sem filtro")
 
 # 3 cooldown 429: provider descansando sai da cadeia (sem retry cego)
 c = rot.cadeia("codigo", cooldown=["zen"])
@@ -28,9 +31,12 @@ assert rot.em_cooldown({"x": "lixo"}) == ["x"]  # ilegível = descansa
 print("PASS cooldown 429 tira provider e expira no reset")
 
 # 4 config: só {env:PLACEHOLDER}, limit declarado, small_model, compaction
+# Providers cadastrados (zen/nvidia) não são reconfigurados; provider sem
+# cadastro (openrouter etc.) não entra no fragmento de despacho.
 frag = rot.fragmento_config("codigo")
 txt = json.dumps(frag)
-assert "{env:OPENROUTER_API_KEY}" in txt and "sk-" not in txt
+assert "OPENROUTER_API_KEY" not in txt and "sk-" not in txt
+assert frag["_cadastro_confirmado"] == rot.CONFIRMADO_CADASTRO
 for p in frag["provider"].values():
     assert p["options"]["apiKey"].startswith("{env:")
     for m in p["models"].values():
@@ -44,4 +50,14 @@ print("PASS config placeholder+limit+small_model+compaction, model=",
 assert rot.cadeia("visao") and rot.cadeia("pequeno")
 print("PASS papéis visao/pequeno; visao[0]=", rot.cadeia("visao")[0]["model"],
       "pequeno[0]=", rot.cadeia("pequeno")[0]["model"])
-print("TOTAL PASS 5 grupos")
+
+# 6 cadastro confirmado 2026-12-22: cadeia de despacho só zen+nvidia;
+# fallback de código sem zen é o Kimi Nvidia cadastrado, nunca openrouter/
+# gemini/groq (sem cadastro = erro + missão refeita)
+for papel in ["codigo", "geral", "visao", "pequeno", "longo"]:
+    assert all(x["provider"] in rot.PROVIDERS_CADASTRADOS
+               for x in rot.cadeia(papel, pago_ok=True)), papel
+c = rot.cadeia("codigo", cooldown=["zen"])
+assert [x["model"] for x in c] == ["nvidia/moonshotai/kimi-k3.1-pro"], c
+print("PASS só cadastrados na cadeia; fallback sem zen =", c[0]["model"])
+print("TOTAL PASS 6 grupos")

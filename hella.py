@@ -23,8 +23,18 @@ import urllib.request
 
 import gi
 
+# Otimização de RAM (27/12/2026): renderiza os WebProcess por software (sem
+# composição acelerada). Medido: ~100 MB a menos na webview do Muse; o chat
+# de texto continua funcionando normal. Reverter = apagar esta linha.
+os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bridge_health import PonteDegradada  # noqa: E402
+from leitura_limitada import (executar_limitado, ler_arquivo_limitado,
+                              ler_json_limitado,
+                              ler_stream_limitado)  # noqa: E402
+from dedup_eco import PENDING_TTL, baseline as eco_baseline  # noqa: E402
+from dedup_eco import norm_text, reconcile as eco_reconcile  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -45,13 +55,86 @@ COMMAND_PATH = os.path.join(DATA_DIR, "comando.json")  # CLI local -> app aberto
 POLL_SECONDS = 2
 AWAIT_TIMEOUT = 60      # segundos aguardando a resposta começar após envio
 TYPING_MAX = 180        # teto absoluto do indicador "digitando"
-PENDING_TTL = 30        # eco local sem confirmação do Muse expira em 30s
+# PENDING_TTL vem de dedup_eco (90s; extração real já atrasou 34s)
 A2A_HEALTH_URL = "http://127.0.0.1:8317/health"
-DEFAULT_PREFS = {"sidebarWidth": 280, "showA2a": True,
-                 "density": "normal", "fontSize": 14.5, "accent": "amber"}
+DEFAULT_PREFS = {"sidebarWidth": 280, "showFarm": True, "showA2a": True,
+                 "density": "normal", "fontSize": 14.5, "accent": "blue"}
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 IMAGE_MAX_B64 = 7_500_000  # ~5,6 MB de imagem
+IMAGE_MAX_BYTES = 5 * 1024 * 1024  # teto ANTES de ler o arquivo (rodada 40)
+# tetos dos JSON locais (rodada 41): ui-state sanitizado cabe folgado em
+# 1 MiB; comando carrega imagem base64 de ate ~7,5 MB + texto -> 16 MiB
+UI_STATE_MAX_BYTES = 1 * 1024 * 1024
+COMMAND_MAX_BYTES = 16 * 1024 * 1024
+# tetos das respostas HTTP do A2A local (rodada 42): health e pequeno;
+# ListTasks limit=5 sem artefato cabe folgado em 2 MiB
+A2A_HEALTH_MAX_BYTES = 256 * 1024
+A2A_LIST_MAX_BYTES = 2 * 1024 * 1024
+A2A_TOKEN_MAX_BYTES = 4096  # rodada 44: token gerado tem 43 chars
 A2A_TOKEN_PATH = os.path.expanduser("~/.config/hella-app/a2a-token")
+
+
+class PollGate:
+    """Single-flight + pending coalescido + seq monotonico (2026-12-28).
+
+    Antes: cada _refresh_* abria thread sem trava; _on_ui_loaded/
+    janela-ativa/timer criavam cadeias duplicadas, resultado velho
+    podia sobrescrever o novo e excecao no apply matava o reagenda.
+    begin() devolve seq ou None (ja voando: marca pending, 1 so);
+    finish(seq) devolve 'again' (pending: coleta ja), 'schedule'
+    (reagenda normal) ou 'stale' (seq velho: descarta, nao mexe no
+    voo atual). Quem chama SEMPRE reagenda no finally."""
+
+    def __init__(self):
+        self.seq = 0
+        self.applied = 0
+        self.inflight = False
+        self.pending = False
+
+    def begin(self):
+        if self.inflight:
+            self.pending = True
+            return None
+        self.inflight = True
+        self.seq += 1
+        return self.seq
+
+    def finish(self, seq):
+        if seq is not None and seq <= self.applied:
+            return "stale"
+        if seq is not None:
+            self.applied = seq
+        if seq is None or seq == self.seq:
+            self.inflight = False
+        if self.pending:
+            self.pending = False
+            return "again"
+        return "schedule"
+
+
+
+def _core_agents(payload):
+    """Payload sem o que anda sozinho (collectedAt, elapsedSec,
+    idade/checkedAt da quota): hash de render nao muda so porque o
+    relogio andou; o tick de 1s na UI atualiza o texto."""
+    core = {k: v for k, v in (payload or {}).items()
+            if k not in ("collectedAt", "nextDelaySec")}
+    a2a = dict(core.get("a2a") or {})
+    cur = a2a.get("current")
+    if isinstance(cur, dict):
+        a2a["current"] = {k: v for k, v in cur.items()
+                          if k != "elapsedSec"}
+    core["a2a"] = a2a
+    wi = core.get("workerInfo")
+    if isinstance(wi, dict):
+        wi = dict(wi)
+        wi.pop("collectedAt", None)
+        q = wi.get("quota")
+        if isinstance(q, dict):
+            wi["quota"] = {k: v for k, v in q.items()
+                           if k not in ("sourceAgeSec", "checkedAt")}
+        core["workerInfo"] = wi
+    return core
 
 CSS = """
 window { background-color: #1b1b1c; }
@@ -113,13 +196,14 @@ def run_bg(cmd):
 # Detecta composer (logado) vs tela de login; extrai mensagens do DOM.
 JS_POLL = r"""
 (function(){
+  var __t0 = performance.now();
   try {
     function visible(el){
       if (!el) return false;
       var r = el.getBoundingClientRect();
+      if (r.width <= 40 || r.height <= 10) return false;
       var st = getComputedStyle(el);
-      return r.width > 40 && r.height > 10
-        && st.display !== 'none' && st.visibility !== 'hidden';
+      return st.display !== 'none' && st.visibility !== 'hidden';
     }
     function findComposer(){
       var cands = document.querySelectorAll(
@@ -194,7 +278,7 @@ JS_POLL = r"""
       return t.replace(/\[\[hatch_widget:[^\]]*\]\]/g, '').trim();
     }
     function extractMessages(){
-      var out = [];
+      var out = [], roleCount = 0, bodyCount = 0;
       var logEl = document.querySelector(
         '[role="log"][aria-label*="Mensagens" i]');
       if (!logEl){
@@ -205,7 +289,7 @@ JS_POLL = r"""
           }
         }
       }
-      if (!logEl) return out;
+      if (!logEl) return {msgs: out, raw: 0, roles: 0, bodies: 0};
       /* lista virtualizada: sem rolar pro fim, mensagens novas nao
          renderizam na webview escondida e a extracao congela nas
          antigas (2026-12-21 22:25, hella travada em 22). Rola o
@@ -230,16 +314,17 @@ JS_POLL = r"""
           : (rr === 'assistant' || rr === 'agent' || rr === 'model')
             ? 'hella' : null;
         if (!role) continue;
+        roleCount++;
         var text = '';
         if (role === 'user'){
           var bubble = item.querySelector('.hatch-chat-groupable-bubble');
-          if (bubble) text = bubble.innerText || bubble.textContent || '';
+          if (bubble){ bodyCount++; text = bubble.innerText || bubble.textContent || ''; }
           /* o rótulo "Você:" é um span sr-only dentro do balão */
           text = text.replace(/^\s*Voc[eê]\s*:\s*\n?/i, '');
         } else {
           var body = item.querySelector(
             '[data-hatch-assistant-message-body="true"]');
-          if (body) text = body.innerText || body.textContent || '';
+          if (body){ bodyCount++; text = body.innerText || body.textContent || ''; }
         }
         /* mensagens antigas virtualizadas ficam só com o surrogate
            de acessibilidade (texto completo, com prefixo de autor) */
@@ -247,6 +332,7 @@ JS_POLL = r"""
           var sur = item.querySelector(
             '[data-message-accessibility-surrogate]');
           if (sur){
+            bodyCount++;
             text = String(sur.textContent || '').replace(
               /^\s*Mensagem do (usu[aá]rio|user|assistant|assistente)\s*:\s*/i,
               '');
@@ -260,7 +346,7 @@ JS_POLL = r"""
         var anchors = item.querySelectorAll('a[href]');
         for (var ai = 0; ai < anchors.length && links.length < 6; ai++){
           var href = anchors[ai].href || '';
-          var lab = clean(anchors[ai].innerText || anchors[ai].textContent || '');
+          var lab = clean(anchors[ai].textContent || ''); /* sem innerText: label nao precisa layout */
           if (!href || /^javascript:/i.test(href)) continue;
           if (/^https?:\/\//i.test(href)) links.push({label: lab || href, href: href});
           else realOnly++;
@@ -281,10 +367,12 @@ JS_POLL = r"""
         out.push({role: role, text: text, links: links,
                   images: images, realOnly: realOnly});
       }
-      return out;
+      return {msgs: out, raw: docItems.length, roles: roleCount,
+              bodies: bodyCount};
     }
 
-    var msgs = extractMessages();
+    var extracted = extractMessages();
+    var msgs = extracted.msgs;
 
     /* --- título da conversa + lista real de conversas paralelas --- */
     var threads = [];
@@ -317,85 +405,24 @@ JS_POLL = r"""
       }
     }
 
-    /* --- digitando: só sinal real de geração, fora do painel de status
-       (que tem um botão fixo "Parar tarefa" de tarefa agendada) --- */
+    /* --- UMA varredura de botoes (perf 2026-12-22): antes 3 scans
+       completos (typing/probes/aprovacoes), cada um visible()=
+       getBoundingClientRect+getComputedStyle e innerText em TODOS
+       os botoes = reflow forcado ~2x/s no streaming, sob swap.
+       Agora: rotulo por atributo/textContent (sem layout) e
+       visible() SO no candidato que casa o regex. Saida identica:
+       typing, probes send/voice, actions aprovacao/opcao. --- */
     var typing = false;
     var logRegion = document.querySelector('[role="log"]');
-    if (logRegion && logRegion.querySelector('[aria-busy="true"]')){
+    if (logRegion && logRegion.querySelector('[aria-busy="true"]'))
       typing = true;
-    }
-    if (!typing){
-      var allBtns = document.querySelectorAll('button, [role="button"]');
-      for (var b = 0; b < allBtns.length; b++){
-        var btn = allBtns[b];
-        if (!visible(btn)) continue;
-        if (btn.closest(
-            '[data-testid="hatch-status-panel-sliding-surface"]')) continue;
-        var lab = ((btn.getAttribute('aria-label') || '') + ' '
-          + (btn.getAttribute('title') || '') + ' '
-          + (btn.getAttribute('data-testid') || ''))
-          .replace(/\s+/g, ' ').trim();
-        if (!lab) continue;
-        if (/^(parar|stop)$/i.test(lab)
-            || /^(parar|stop)\s+(de\s+)?(gerar|gera[cç][aã]o|resposta|mensagem|streaming|generating|response)/i.test(lab)
-            || /(stop[-_ ]?(generating|streaming|response)|parar[-_ ]?(gera[cç][aã]o|resposta|gerar))/i.test(lab)){
-          typing = true; break;
-        }
-      }
-    }
-
-    var rawItems = document.querySelectorAll(
-      '[data-message-item="true"]').length;
-
-    /* --- probes do alarme 'ponte degradada: X' (Q1): contagens no
-       mesmo poll, sem poll novo. Fecha o ponto cego: seletor de item
-       renomeado zera rawItems+mensagens juntos e a condição antiga
-       nunca disparava. emptyConversation = conversa nova vazia
-       declarada (sem itens e sem título de conversa existente), pra
-       não alarmar chat novo. --- */
-    var roleItems = document.querySelectorAll(
-      '[data-message-item="true"][data-message-role]').length;
-    var textBodies = document.querySelectorAll(
-      '.hatch-chat-groupable-bubble, '
-      + '[data-hatch-assistant-message-body="true"], '
-      + '[data-message-accessibility-surrogate]').length;
-    var sendButton = 0, voiceButton = 0;
-    var probeBtns = document.querySelectorAll('button, [role="button"]');
-    for (var pb = 0; pb < probeBtns.length; pb++){
-      var plab = ((probeBtns[pb].getAttribute('aria-label') || '') + ' '
-        + (probeBtns[pb].getAttribute('title') || '') + ' '
-        + (probeBtns[pb].getAttribute('data-testid') || ''));
-      if (/enviar|send|submit/i.test(plab)) sendButton++;
-      if (/^(ligar|call)\b/i.test(plab.trim())
-          || /\b(ligar|call)\b/i.test(plab)) voiceButton++;
-    }
-    var probes = {
-      composer: composer ? 1 : 0,
-      log: document.querySelectorAll('[role="log"]').length,
-      items: rawItems,
-      roles: roleItems,
-      textBodies: textBodies,
-      threads: rows.length,
-      sendButton: sendButton,
-      composerText: String(composer.value
-        || composer.innerText || '').trim().length,
-      fileInputs: document.querySelectorAll(
-        'input[type="file"]').length,
-      voiceButton: voiceButton,
-      emptyConversation: rawItems === 0 && msgs.length === 0
-        && (url.indexOf('/thread/new') !== -1 || !currentTitle
-            || /^(nova conversa|new chat|nova sess[aã]o)$/i
-                 .test(currentTitle))
-    };
-
-    /* --- opcoes clicaveis + aprovacoes da conversa real atravessam:
-       botoes nas ultimas mensagens (widgets de opcoes) e botoes de
-       aprovacao/permissao em qualquer lugar fora da sidebar/status.
-       So rotulo+tipo atravessam; o clique volta e clica no botao
-       REAL pelo rotulo exato (JS_CLICK_REAL). --- */
     function btnLabel(b){
       return clean((b.innerText || b.textContent || '')
         || (b.getAttribute('aria-label') || ''));
+    }
+    function btnPrefilter(b){
+      return clean((b.textContent || '') + ' '
+        + (b.getAttribute('aria-label') || ''));
     }
     var actions = [], actSeen = {};
     function addAction(label, kind){
@@ -408,34 +435,75 @@ JS_POLL = r"""
     }
     var approveRe = /^(aprovar|permitir|allow|approve|aceitar|confirmar|negar|recusar|deny|reject|n[aã]o permitir)\b/i;
     var skipRe = /^(copiar|copy|editar|edit|regenerar|regenerate|curtir|like|descurtir|dislike|compartilhar|share|mais op|more|enviar|send|ligar|call|parar|stop|anexar|attach|microfone|mic|reagir|responder|convidar|abrir imagem)\b/i;
-    var logNow = document.querySelector('[role="log"]');
-    if (logNow){
-      var itemsNow = logNow.querySelectorAll('[data-message-item="true"]');
-      var fromItem = Math.max(0, itemsNow.length - 3);
-      for (var mi = fromItem; mi < itemsNow.length; mi++){
-        var mbtns = itemsNow[mi].querySelectorAll('button, [role="button"]');
-        for (var mb = 0; mb < mbtns.length; mb++){
-          if (!visible(mbtns[mb]) || mbtns[mb].disabled) continue;
-          var mlab = btnLabel(mbtns[mb]);
-          if (!mlab || skipRe.test(mlab)) continue;
-          addAction(mlab, approveRe.test(mlab) ? 'approval' : 'option');
-        }
-      }
-    }
-    var allAct = document.querySelectorAll('button, [role="button"]');
-    for (var ab = 0; ab < allAct.length; ab++){
-      var abtn = allAct[ab];
-      if (!visible(abtn) || abtn.disabled) continue;
-      if (abtn.closest('[data-testid="hatch-status-panel-sliding-surface"]')
-          || abtn.closest('[data-testid="hatch-thread-row"]')) continue;
-      var alab = btnLabel(abtn);
+    var stopRe = /^(parar|stop)$|^(parar|stop)\s+(de\s+)?(gerar|gera[cç][aã]o|resposta|mensagem|streaming|generating|response)|(stop[-_ ]?(generating|streaming|response)|parar[-_ ]?(gera[cç][aã]o|resposta|gerar))/i;
+    var sendButton = 0, voiceButton = 0;
+    var allBtns = document.querySelectorAll('button, [role="button"]');
+    for (var b = 0; b < allBtns.length; b++){
+      var btn = allBtns[b];
+      var lab = ((btn.getAttribute('aria-label') || '') + ' '
+        + (btn.getAttribute('title') || '') + ' '
+        + (btn.getAttribute('data-testid') || ''))
+        .replace(/\s+/g, ' ').trim();
+      if (/enviar|send|submit/i.test(lab)) sendButton++;
+      if (/\b(ligar|call)\b/i.test(lab)) voiceButton++;
+      if (!typing && lab && stopRe.test(lab)
+          && !btn.closest(
+            '[data-testid="hatch-status-panel-sliding-surface"]')
+          && visible(btn))
+        typing = true;
+      if (btn.disabled) continue;
+      if (!approveRe.test(btnPrefilter(btn))) continue;
+      var alab = btnLabel(btn);
       if (!alab || !approveRe.test(alab)) continue;
-      var ctx = abtn.closest('[role="dialog"], [role="alertdialog"], section, form');
-      var ctxText = ctx ? (ctx.innerText || '') : '';
+      if (btn.closest('[data-testid="hatch-status-panel-sliding-surface"]')
+          || btn.closest('[data-testid="hatch-thread-row"]')) continue;
+      if (!visible(btn)) continue;
+      var ctx = btn.closest('[role="dialog"], [role="alertdialog"], section, form');
+      var ctxText = ctx ? (ctx.innerText || ctx.textContent || '') : '';
       if (/aprova|permiss|permission|approval|autoriz/i.test(ctxText)
           || /^(aprovar|permitir|allow|approve|negar|deny)\b/i.test(alab))
         addAction(alab, 'approval');
     }
+    /* opcoes clicaveis das ultimas 3 mensagens (scan pequeno) */
+    if (logRegion){
+      var itemsNow = logRegion.querySelectorAll('[data-message-item="true"]');
+      var fromItem = Math.max(0, itemsNow.length - 3);
+      for (var mi = fromItem; mi < itemsNow.length; mi++){
+        var mbtns = itemsNow[mi].querySelectorAll('button, [role="button"]');
+        for (var mb = 0; mb < mbtns.length; mb++){
+          if (mbtns[mb].disabled) continue;
+          if (skipRe.test(btnPrefilter(mbtns[mb]))) continue;
+          var mlab = btnLabel(mbtns[mb]);
+          if (!mlab || skipRe.test(mlab)) continue;
+          if (!visible(mbtns[mb])) continue;
+          addAction(mlab, approveRe.test(mlab) ? 'approval' : 'option');
+        }
+      }
+    }
+    var rawItems = document.querySelectorAll(
+      '[data-message-item="true"]').length;
+    var probes = {
+      composer: composer ? 1 : 0,
+      log: document.querySelectorAll('[role="log"]').length,
+      items: rawItems,
+      roles: document.querySelectorAll(
+        '[data-message-item="true"][data-message-role]').length,
+      textBodies: document.querySelectorAll(
+        '.hatch-chat-groupable-bubble, '
+        + '[data-hatch-assistant-message-body="true"], '
+        + '[data-message-accessibility-surrogate]').length,
+      threads: rows.length,
+      sendButton: sendButton,
+      composerText: String(composer.value
+        || composer.innerText || '').trim().length,
+      fileInputs: document.querySelectorAll(
+        'input[type="file"]').length,
+      voiceButton: voiceButton,
+      emptyConversation: rawItems === 0 && msgs.length === 0
+        && (url.indexOf('/thread/new') !== -1 || !currentTitle
+            || /^(nova conversa|new chat|nova sess[aã]o)$/i
+                 .test(currentTitle))
+    };
     var composerTextValue = String(composer.value
       || composer.innerText || '').slice(0, 4000);
 
@@ -448,7 +516,8 @@ JS_POLL = r"""
                            typing: typing,
                            conversationTitle: currentTitle,
                            threads: threads.slice(0, 30), actions: actions,
-                           composerTextValue: composerTextValue});
+                           composerTextValue: composerTextValue,
+                           pollMs: Math.round(performance.now() - __t0)});
   } catch (e) {
     return JSON.stringify({state: 'error', error: String(e),
                            url: location.href, title: document.title,
@@ -458,7 +527,7 @@ JS_POLL = r"""
 """
 
 # MutationObserver (missão 7, crítica Gemini): a página avisa quando o DOM
-# muda (debounce 350ms) via script message handler; polling vira fallback
+# muda (debounce 250ms, delay 2026-12-22) via script message handler; polling vira fallback
 # lento (15s ativo / 45s inativo) em vez de relógio cego de 2,5-4s.
 JS_OBSERVER = r"""
 (function(){
@@ -476,7 +545,7 @@ JS_OBSERVER = r"""
     var obs = new MutationObserver(function(muts){
       count += muts.length;
       if (timer) return;
-      timer = setTimeout(ping, 350);
+      timer = setTimeout(ping, 250); /* delay: extracao pollMs 2-8ms medido; 600ms era o gargalo percebido */
     });
     obs.observe(document.documentElement,
       {childList: true, subtree: true, characterData: true});
@@ -667,9 +736,9 @@ JS_SEND = r"""
           btn.click();
           setTimeout(function(){
             if (sentConfirmed()){ finish(true, 'botao-enviar'); return; }
-            if (attempt < 4){ trySend(attempt + 1); return; }
+            if (attempt < 6){ trySend(attempt + 1); return; }
             finish(false, '', 'envio-nao-confirmado');
-          }, 450);
+          }, 220);
           return;
         }
         if (attempt < 6){
@@ -689,7 +758,7 @@ JS_SEND = r"""
       attachThen(function(ok, how){
         if (!ok){ finish(false, '', how || 'imagem-nao-anexou'); return; }
         insertText();
-        setTimeout(function(){ trySend(0); }, 200);
+        setTimeout(function(){ trySend(0); }, 60);
       });
     }
   } catch (e) {
@@ -975,12 +1044,22 @@ class HellaWindow(Adw.ApplicationWindow):
         self._last_agent_sig = None
         self._ui_state_loaded = False
         self._ui_state = {"excluded": [],
-                          "collapsed": {"a2a": False},
+                          "collapsed": {"farm": False, "a2a": False},
                           "prefs": dict(DEFAULT_PREFS)}
         self._poll_timer = None
         self._poll_idle = 0
         self._last_msg_sig = None
+        self._last_status_json = None
         self._last_agents_json = None
+        self._farm_timer = None
+        self._agents_timer = None
+        self._agents_gate = PollGate()
+        self._farm_gate = PollGate()
+        self._last_agents_payload = None
+        self._last_status_payload = None
+        self._agents_reports_cache = (0.0, [])
+        self._agents_missions_cache = (0.0, [])
+        self._agents_tasks_cache = {"at": 0.0, "key": None, "tasks": []}
         self._load_started = 0.0
         self._send_seq = 0
         self._probe_done = False
@@ -991,6 +1070,7 @@ class HellaWindow(Adw.ApplicationWindow):
         self._window_active = True
         self._observer_ok = False
         self._poll_count = 0
+        self._last_poll_ms = None
         self._mutation_count = 0
         self._metrics_since = time.time()
         self._last_notified_task = None
@@ -1029,6 +1109,20 @@ class HellaWindow(Adw.ApplicationWindow):
 
         self.web = WebKit.WebView(network_session=session)
         ws = self.web.get_settings()
+        # Otimização de RAM (27/12/2026): a UI local é um related-view e
+        # roda no MESMO WebKitWebProcess do Muse. Sem esta feature o WebKit
+        # ainda abria 2 processos (UI ~77 MB + Muse ~550 MB); com ela os
+        # dois compartilham 1 processo só (testado nesta máquina).
+        try:
+            fl = WebKit.Settings.get_all_features()
+            for i in range(fl.get_length()):
+                feat = fl.get(i)
+                if feat and feat.get_identifier() == "UsesSingleWebProcess":
+                    ws.set_feature_enabled(feat, True)
+                    log("feature UsesSingleWebProcess habilitada")
+                    break
+        except Exception as exc:  # noqa: BLE001
+            log(f"nao foi possivel habilitar UsesSingleWebProcess: {exc}")
         ws.set_user_agent(
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -1056,16 +1150,19 @@ class HellaWindow(Adw.ApplicationWindow):
         self.connect("notify::is-active", self._on_window_active)
         log(f"web criada: uri={self.web.get_uri()!r} "
             f"realized={self.web.get_realized()} mapped={self.web.get_mapped()}")
-        self.web.load_uri(MUSE_URL)
-
         # --- interface local ---
-        ui_session = WebKit.NetworkSession.new_ephemeral()
-        self.ui = WebKit.WebView(network_session=ui_session)
+        # Otimização de RAM (27/12/2026): related-view + UsesSingleWebProcess
+        # = UI e Muse no MESMO WebKitWebProcess e na mesma sessão de rede
+        # (antes eram 2 WebKitWebProcess: UI ~77 MB + Muse ~550 MB).
+        self.ui = WebKit.WebView(related_view=self.web)
         self.ui.set_vexpand(True)
         ucm = self.ui.get_user_content_manager()
         ucm.register_script_message_handler("hella", None)
         ucm.connect("script-message-received::hella", self._on_ui_message)
         self.ui.connect("load-changed", self._on_ui_loaded)
+        # Só navega depois que a related-view existe, para nascerem juntas
+        # no único WebProcess.
+        self.web.load_uri(MUSE_URL)
 
         self.loadbar = Gtk.ProgressBar()
         self.loadbar.add_css_class("loadbar")
@@ -1088,7 +1185,11 @@ class HellaWindow(Adw.ApplicationWindow):
         keys.connect("key-pressed", self._on_key)
         self.add_controller(keys)
 
-        GLib.timeout_add_seconds(20, self._refresh_agents)
+        # Status vivo sem poll burro: cadencia adaptativa reagendada a
+        # cada coleta (busy=2s, idle=8s, offline=15s, janela inativa=30s;
+        # farm 10s/30s). Hash dedup ja evita JS/render repetido.
+        GLib.timeout_add(400, self._refresh_status)
+        GLib.timeout_add(400, self._refresh_agents)
         if MODO_FALSO:
             self._schedule_poll(600)
             GLib.timeout_add(1500, self._check_command)
@@ -1260,7 +1361,7 @@ class HellaWindow(Adw.ApplicationWindow):
                 and not self._login_mode \
                 and self._focus_where != "other":
             # Colar imagem: o evento paste do WebKitGTK nao entrega a
-            # imagem do clipboard de forma confiavel (o WebKit nao
+            # imagem do clipboard de forma confiavel (usuario nao
             # conseguia colar ate 2026-12-21). Intercepta no GTK e le
             # o clipboard nativo; sem imagem, deixa o paste de texto
             # seguir normal pra UI.
@@ -1300,7 +1401,7 @@ class HellaWindow(Adw.ApplicationWindow):
             return False
 
     def _push_pasted_image(self, name, mime, raw, source):
-        if len(raw) > 5 * 1024 * 1024:
+        if len(raw) > IMAGE_MAX_BYTES:
             log(f"colar imagem: grande demais ({len(raw)} bytes) via {source}")
             self._ui_js("window.setSendNotice && window.setSendNotice("
                         "'Imagem colada grande demais (máx. 5 MB).', 'err')")
@@ -1372,8 +1473,17 @@ class HellaWindow(Adw.ApplicationWindow):
                 mime = mimetypes.guess_type(path)[0] or ""
                 if mime not in IMAGE_TYPES:
                     continue
-                with open(path, "rb") as fh:
-                    raw = fh.read()
+                # teto antes de ler: arquivo gigante nao entra na RAM
+                # so pra ser recusado depois (rodada 40)
+                raw = ler_arquivo_limitado(path, IMAGE_MAX_BYTES)
+                if raw is None:
+                    log(f"colar imagem: arquivo grande demais "
+                        f"({os.path.getsize(path)} bytes) via {source}")
+                    self._ui_js("window.setSendNotice && "
+                                "window.setSendNotice("
+                                "'Imagem colada grande demais "
+                                "(máx. 5 MB).', 'err')")
+                    return
                 self._push_pasted_image(os.path.basename(path), mime,
                                         raw, source + "/arquivo")
                 return
@@ -1450,7 +1560,7 @@ class HellaWindow(Adw.ApplicationWindow):
                         f"{json.dumps(msg, ensure_ascii=False)}, "
                         f"{'ok' if ok else 'err'!r})")
             self._last_actions_json = None
-            self._schedule_poll(700)
+            self._schedule_poll(300)
         self._eval(self.web, js, done)
 
     def _set_ui_zoom(self, action):
@@ -1496,6 +1606,14 @@ class HellaWindow(Adw.ApplicationWindow):
             if self._transport == "suspended":
                 self._set_transport("idle")
             self._schedule_poll(300)
+            # status vivo ao voltar: coleta ja, sem duplicar timer
+            for attr, fn in (("_agents_timer", self._refresh_agents),
+                             ("_farm_timer", self._refresh_status)):
+                tid = getattr(self, attr, None)
+                if tid:
+                    GLib.source_remove(tid)
+                    setattr(self, attr, None)
+                fn()
         else:
             log("janela inativa: polling/render suspensos (fallback 45s)")
             if self._transport in ("idle", "streaming"):
@@ -1516,7 +1634,7 @@ class HellaWindow(Adw.ApplicationWindow):
         self._mutation_count += 1
         # Janela inativa: coalesce (fallback lento cuida); ativa: extrai já.
         if self._window_active:
-            self._schedule_poll(120)
+            self._schedule_poll(40)
 
     def _install_observer(self):
         def done(raw):
@@ -1532,7 +1650,8 @@ class HellaWindow(Adw.ApplicationWindow):
             f"({self._poll_count / elapsed:.2f}/s) "
             f"mutacoes={self._mutation_count} estado={self._transport} "
             f"observer={'ok' if self._observer_ok else 'off'} "
-            f"janela={'ativa' if self._window_active else 'inativa'}")
+            f"janela={'ativa' if self._window_active else 'inativa'} "
+            f"pollMs={self._last_poll_ms}")
         self._poll_count = 0
         self._mutation_count = 0
         self._metrics_since = time.time()
@@ -1623,6 +1742,22 @@ class HellaWindow(Adw.ApplicationWindow):
         if event == WebKit.LoadEvent.FINISHED:
             if MODO_FALSO and self._ui_state_loaded:
                 self._push_ui_state()
+            # UI nova nasce vazia: hash/cache velho suprimia o reenvio
+            # e a sidebar ficava no placeholder (2026-12-28). Zera e
+            # reenvia o ultimo payload ja; coleta fresca em seguida
+            # (single-flight coalesce se ja houver uma voando).
+            self._last_agents_json = None
+            self._last_status_json = None
+            self._last_agent_sig = None
+            if self._last_status_payload is not None:
+                self._ui_js("window.setFarmStatus && window.setFarmStatus("
+                            + json.dumps(self._last_status_payload,
+                                         ensure_ascii=False) + ")")
+            if self._last_agents_payload is not None:
+                self._ui_js("window.setAgentStatus && window.setAgentStatus("
+                            + json.dumps(self._last_agents_payload,
+                                         ensure_ascii=False) + ")")
+            self._refresh_status()
             self._refresh_agents()
             if MODO_FALSO:
                 self._last_messages_json = None  # força repovoar a UI
@@ -1695,7 +1830,10 @@ class HellaWindow(Adw.ApplicationWindow):
             self._real_control("dictate")
             return
         target = msg.get("target", "")
-        if target == "voice-call":
+        if target == "open-game":
+            # multi-window: so a janela do app (retrato), nunca show-full-ui
+            run_bg(["waydroid", "app", "launch", "com.exemplo.appafk"])
+        elif target == "voice-call":
             self._voice_call()
         elif target == "voice-end":
             self._voice_end()
@@ -1731,6 +1869,7 @@ class HellaWindow(Adw.ApplicationWindow):
                                               int(p.get("sidebarWidth", 280))))
         except (TypeError, ValueError):
             pass
+        out["showFarm"] = bool(p.get("showFarm", True))
         out["showA2a"] = bool(p.get("showA2a", True))
         if p.get("density") in ("normal", "compact"):
             out["density"] = p["density"]
@@ -1739,7 +1878,7 @@ class HellaWindow(Adw.ApplicationWindow):
                                             float(p.get("fontSize", 14.5))))
         except (TypeError, ValueError):
             pass
-        if p.get("accent") in ("amber", "cyan", "purple"):
+        if p.get("accent") in ("blue", "amber", "cyan", "purple"):
             out["accent"] = p["accent"]
         return out
 
@@ -1760,6 +1899,7 @@ class HellaWindow(Adw.ApplicationWindow):
         return {
             "excluded": clean_excluded,
             "collapsed": {
+                "farm": bool(col.get("farm", False)),
                 "a2a": bool(col.get("a2a", False)),
             },
             "prefs": cls._sanitize_prefs(prefs),
@@ -1772,8 +1912,7 @@ class HellaWindow(Adw.ApplicationWindow):
         """Carrega ui-state.json (exclusões, cards minimizados e
         preferências). Ausente/corrompido é ignorado sem quebrar."""
         try:
-            with open(UI_STATE_PATH, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
+            raw = ler_json_limitado(UI_STATE_PATH, UI_STATE_MAX_BYTES)
         except FileNotFoundError:
             return
         except Exception as exc:  # noqa: BLE001
@@ -1787,7 +1926,7 @@ class HellaWindow(Adw.ApplicationWindow):
         self._ui_state_loaded = True
         c = self._ui_state["collapsed"]
         log(f"estado UI carregado: {len(self._ui_state['excluded'])} "
-            f"conversa(s) oculta(s), "
+            f"conversa(s) oculta(s), farm={'min' if c['farm'] else 'exp'}, "
             f"a2a={'min' if c['a2a'] else 'exp'}, "
             f"prefs={self._ui_state['prefs']}")
 
@@ -1857,7 +1996,7 @@ class HellaWindow(Adw.ApplicationWindow):
             log(f"evaluate_javascript falhou: {exc}")
 
     def _norm_text(self, s):
-        return " ".join(str(s or "").split()).strip().lower()
+        return norm_text(s)
 
     def _set_typing_ui(self, on):
         on = bool(on)
@@ -1927,6 +2066,10 @@ class HellaWindow(Adw.ApplicationWindow):
                            "ponte ainda conectando — texto mantido, "
                            "tenta de novo em instantes", text, has_image)
             return
+        # E34 duplicada: baseline ANTES de enviar. Capturar no finish
+        # incluia a real ja extraida por poll rapido -> eco nunca
+        # reconciliava e duplicava ao lado da extraida por 30s.
+        eco_base = eco_baseline(self._last_messages, text)
         log(f"enviando {len(text)} chars"
             f"{' + imagem ' + image['name'] if image else ''} "
             f"para o composer escondido (id={send_id})")
@@ -1939,26 +2082,24 @@ class HellaWindow(Adw.ApplicationWindow):
                 f"erro={error!r}")
             if ok:
                 now = time.time()
+                # eco fonte unica: este pending no merged. A UI nao
+                # appenda mais no ack (2 fontes = duplicada).
+                display = text
+                if has_image:
+                    display = (display + "\n" if display else "") \
+                        + "[imagem anexada]"
                 self._pending.append({
-                    "text": text or "[imagem]",
-                    "ts": now,
-                    "user_matches": sum(
-                        1 for m in self._last_messages
-                        if m.get("role") == "user"
-                        and self._norm_text(m.get("text"))
-                        == self._norm_text(text or "[imagem]")),
-                    "assistant_count": sum(
-                        1 for m in self._last_messages
-                        if m.get("role") == "hella"),
+                    "text": display, "match": text,
+                    "has_image": has_image, "ts": now, **eco_base,
                 })
                 self._awaiting = True
                 self._await_until = now + AWAIT_TIMEOUT
-                self._await_asst_count = self._pending[-1]["assistant_count"]
+                self._await_asst_count = eco_base["assistant_count"]
                 self._await_last_asst = next(
                     (m.get("text", "") for m in reversed(self._last_messages)
                      if m.get("role") == "hella"), "")
                 self._set_typing_ui(True)
-                self._schedule_poll(500)
+                self._schedule_poll(60)  # eco aparece ja, sem append UI
             self._send_ack(send_id, ok, error, text, has_image)
 
         def check(attempt):
@@ -1971,7 +2112,7 @@ class HellaWindow(Adw.ApplicationWindow):
                     finish(bool(st.get("ok")), st.get("via", ""),
                            st.get("error", ""))
                 elif attempt < 12:
-                    GLib.timeout_add(400, lambda: check(attempt + 1) or False)
+                    GLib.timeout_add(150, lambda: check(attempt + 1) or False)
                 else:
                     finish(False, "", "sem confirmação da página")
             self._eval(self.web, JS_SEND_CHECK, got)
@@ -1984,7 +2125,7 @@ class HellaWindow(Adw.ApplicationWindow):
             if not scheduled:
                 finish(False, "", "não consegui falar com a página")
                 return
-            GLib.timeout_add(500, lambda: check(0) or False)
+            GLib.timeout_add(300, lambda: check(0) or False)
 
         self._eval(self.web, js, done)
 
@@ -2057,8 +2198,17 @@ class HellaWindow(Adw.ApplicationWindow):
         --voice-test) grava comando.json e o app aberto executa."""
         try:
             if os.path.exists(COMMAND_PATH):
-                with open(COMMAND_PATH, "r", encoding="utf-8") as fh:
-                    cmd = json.load(fh)
+                try:
+                    cmd = ler_json_limitado(COMMAND_PATH,
+                                            COMMAND_MAX_BYTES)
+                    if not isinstance(cmd, dict):
+                        raise ValueError("comando nao e um objeto JSON")
+                except Exception as exc:  # noqa: BLE001
+                    # Invalido/gigante sai da fila: sem isto o poll de
+                    # 1,5s relia o arquivo inteiro pra sempre (rodada 41).
+                    log(f"comando local invalido (descartado): {exc}")
+                    os.unlink(COMMAND_PATH)
+                    return True
                 os.unlink(COMMAND_PATH)
                 log(f"comando local: {sorted(cmd.keys())}")
                 if "sidebar" in cmd:
@@ -2077,6 +2227,7 @@ class HellaWindow(Adw.ApplicationWindow):
                     # voltam (bug provado em print 2026-12-21).
                     self._last_messages_json = None
                     self._last_threads_json = None
+                    self._last_status_json = None
                     self._last_agents_json = None
                     self._health_warn = None
                     self._bridge_state = None
@@ -2179,6 +2330,8 @@ class HellaWindow(Adw.ApplicationWindow):
         except Exception:  # noqa: BLE001
             log(f"poll ilegivel: {raw[:200]}")
             return
+        if isinstance(data.get("pollMs"), (int, float)):
+            self._last_poll_ms = int(data["pollMs"])
         state = data.get("state", "error")
         if state != self._bridge_state:
             log(f"ponte: {self._bridge_state} -> {state} "
@@ -2295,26 +2448,11 @@ class HellaWindow(Adw.ApplicationWindow):
                     data["conversationTitle"] = ""
                     data["actions"] = []
 
-        # Reconcilia eco local com a extração real, sem duplicar:
-        # enquanto a mensagem enviada não aparece no DOM extraído, ela
-        # fica na lista mesclada; quando aparece (contagem aumenta),
-        # o pendente some. Se não aparecer em PENDING_TTL segundos,
-        # expira e avisa (evita mensagem "fantasma" para sempre).
-        remaining = []
-        now = time.time()
-        expired = 0
-        for p in self._pending:
-            want = self._norm_text(p["text"])
-            matches = sum(
-                1 for m in messages
-                if m.get("role") == "user"
-                and self._norm_text(m.get("text")) == want)
-            if matches > p["user_matches"]:
-                continue
-            if now - float(p.get("ts", now)) > PENDING_TTL:
-                expired += 1
-                continue
-            remaining.append(p)
+        # Reconcilia eco local com a extração real (dedup_eco.py,
+        # teste-dedup-eco.py): baseline pre-envio, eco fonte unica,
+        # nao expira se assistente ja respondeu (extracao atrasada).
+        remaining, expired, merged = eco_reconcile(
+            messages, self._pending, time.time())
         if expired:
             log(f"eco local expirado: {expired} mensagem(ns) sem confirmacao "
                 f"da conversa apos {PENDING_TTL}s")
@@ -2324,17 +2462,6 @@ class HellaWindow(Adw.ApplicationWindow):
             if not remaining:
                 self._awaiting = False
         self._pending = remaining
-        merged = [dict(m) for m in messages]
-        for p in self._pending:
-            insert_at = len(merged)
-            asst_seen = 0
-            for idx, m in enumerate(merged):
-                if m["role"] == "hella":
-                    asst_seen += 1
-                    if asst_seen > p["assistant_count"]:
-                        insert_at = idx
-                        break
-            merged.insert(insert_at, {"role": "user", "text": p["text"]})
         self._last_messages = messages
 
         if merged:
@@ -2456,7 +2583,7 @@ class HellaWindow(Adw.ApplicationWindow):
         elif show_typing or self._awaiting:
             self._set_transport("streaming")
             self._poll_idle = 0
-            self._schedule_poll(1200)
+            self._schedule_poll(700)
         elif changed:
             self._set_transport("idle")
             self._poll_idle = 0
@@ -2472,15 +2599,126 @@ class HellaWindow(Adw.ApplicationWindow):
         except Exception as exc:  # noqa: BLE001
             log(f"JS na UI falsa falhou: {exc}")
 
+    # ---------------------------------------------------------- status farm
+    def _schedule(self, attr, delay, fn):
+        """Reagenda cancelando o timer anterior: uma cadeia só, sempre
+        (cadeia duplicada era metade do bug de 2026-12-28)."""
+        tid = getattr(self, attr, None)
+        if tid:
+            try:
+                GLib.source_remove(tid)
+            except Exception:  # noqa: BLE001 - timer ja disparou
+                pass
+        if delay <= 0:
+            setattr(self, attr, GLib.timeout_add(50, fn))
+        else:
+            setattr(self, attr, GLib.timeout_add_seconds(delay, fn))
+
+    def _refresh_status(self):
+        seq = self._farm_gate.begin()
+        if seq is None:
+            return False  # ja voando: pending coalescido, apply recoleta
+
+        def work():
+            try:
+                env = dict(os.environ)
+                env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
+                env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+                # rodada 52: teto de saida (status/free reais <1 KiB)
+                out = executar_limitado(
+                    ["waydroid", "status"], 64 * 1024, 10, env=env,
+                    modo="cabeca").stdout.decode("utf-8", "replace")
+                frozen = "FROZEN" in out
+                running = "RUNNING" in out and not frozen
+                mem = executar_limitado(
+                    ["free", "-m"], 64 * 1024, 5, modo="cabeca"
+                ).stdout.decode("utf-8", "replace").splitlines()[1].split()
+                total, used, avail = int(mem[1]), int(mem[2]), int(mem[6])
+                payload = {
+                    "state": "on" if running else ("frozen" if frozen else "off"),
+                    "title": ("Farm rodando" if running else
+                              "Farm congelado" if frozen else "Android parado"),
+                    "line": ("Android ativo, app AFK no grind" if running else
+                             "janela do Android fechada pausou o farm" if frozen
+                             else "sessão não iniciada"),
+                    "ramFrac": round(used / total, 3) if total else 0,
+                    "ramText": (f"RAM {used/1024:.1f} / {total/1024:.1f} GiB"
+                                f" · {avail/1024:.1f} livre"),
+                    "collectedAt": time.time(), "stale": False,
+                }
+            except Exception as exc:  # noqa: BLE001
+                payload = dict(self._last_status_payload or
+                               {"state": "off", "title": "Status indisponível",
+                                "line": str(exc)[:60], "ramFrac": 0,
+                                "ramText": "", "collectedAt": time.time()})
+                payload["stale"] = True
+            GLib.idle_add(self._apply_status, payload, seq)
+
+        threading.Thread(target=work, daemon=True).start()
+        return False  # one-shot: _apply_status reagenda no finally
+
+    def _apply_status(self, payload, seq=None):
+        try:
+            if seq is not None and seq <= self._farm_gate.applied:
+                return False  # resultado velho: descarta
+            payload = dict(payload or {})
+            payload.setdefault("collectedAt", time.time())
+            payload["nextDelaySec"] = 10 if self._window_active else 30
+            self._last_status_payload = payload
+            # hash sem collectedAt/nextDelay: frescor vai por canal leve,
+            # render so quando o conteudo muda de verdade
+            core = {k: v for k, v in payload.items()
+                    if k not in ("collectedAt", "nextDelaySec")}
+            enc = json.dumps(core, ensure_ascii=False)
+            if enc != self._last_status_json:
+                self._ui_js("window.setFarmStatus && window.setFarmStatus("
+                            + json.dumps(payload, ensure_ascii=False) + ")")
+                # hash so DEPOIS do envio sem excecao (antes suprimia)
+                self._last_status_json = enc
+            else:
+                self._ui_js("window.setFarmFreshness && "
+                            "window.setFarmFreshness(%r, %r)"
+                            % (payload["collectedAt"],
+                               payload["nextDelaySec"]))
+        except Exception as exc:  # noqa: BLE001
+            self._last_status_json = None  # proximo poll reenvia
+            log(f"apply status falhou (reagenda mesmo assim): {exc}")
+        finally:
+            acao = self._farm_gate.finish(seq)
+            self._schedule("_farm_timer",
+                           0 if acao == "again"
+                           else (10 if self._window_active else 30),
+                           self._refresh_status)
+        return False
+
     # ------------------------------------------------------ painel agentes
     def _refresh_agents(self):
         """Coleta status real do A2A local, missões e relatórios em thread
-        separada (nunca bloqueia a UI; o token só é lido para o header)."""
+        separada (nunca bloqueia a UI; o token só é lido para o header).
+        Single-flight: chamada com coleta voando vira 1 pending."""
+        seq = self._agents_gate.begin()
+        if seq is None:
+            return False
+
         def work():
-            GLib.idle_add(self._apply_agents, self._collect_agents())
+            try:
+                payload = self._collect_agents()
+            except Exception as exc:  # noqa: BLE001
+                # excecao nao mata a cadeia: payload stale/offline honesto
+                payload = dict(self._last_agents_payload or {})
+                payload.setdefault("a2a", {"online": False,
+                                           "bind": "127.0.0.1:8317",
+                                           "busy": False, "queued": 0,
+                                           "last_task": None})
+                payload["a2a"] = dict(payload["a2a"], online=False)
+                payload.setdefault("collectedAt", time.time())
+                payload["stale"] = True
+                payload.setdefault("workerState", "desconhecido")
+                log(f"coleta agentes falhou (stale/offline): {exc}")
+            GLib.idle_add(self._apply_agents, payload, seq)
 
         threading.Thread(target=work, daemon=True).start()
-        return True
+        return False  # one-shot: _apply_agents reagenda no finally
 
     def _collect_agents(self):
         payload = {
@@ -2489,49 +2727,33 @@ class HellaWindow(Adw.ApplicationWindow):
             "worker": "OpenCode/DeepSeek (local)",
             "workerState": "desconhecido",
             "workerDetail": ("opencode run sem shell, cwd do app; modelo "
-                             "conforme config local do OpenCode "
-                             "(observado: deepseek-v4.1-flash-free)"),
+                             "conforme config local do OpenCode"),
             "missions": [],
             "reports": [],
             "workerInfo": None,
             "tasks": [],
+            "collectedAt": time.time(),
+            "stale": False,
         }
         health = None
+        token = ""
+        opener = None
         try:
-            with open(A2A_TOKEN_PATH, "r", encoding="utf-8") as fh:
-                token = fh.read().strip()
+            _tok_raw = ler_arquivo_limitado(A2A_TOKEN_PATH,
+                                            A2A_TOKEN_MAX_BYTES)
+            token = (_tok_raw.decode("utf-8", "ignore").strip()
+                     if _tok_raw else "")
             if token:
                 req = urllib.request.Request(
                     A2A_HEALTH_URL,
                     headers={"Authorization": "Bearer " + token,
                              "Accept": "application/json"})
-                # ProxyHandler vazio: nunca manda o Bearer para um proxy.
+                # ProxyHandler vazio: nunca manda o Bearer via proxy.
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}))
                 with opener.open(req, timeout=1.5) as resp:
-                    health = json.loads(resp.read().decode("utf-8"))
-                # Timeline (§8.4): ListTasks autenticado, sem artefato.
-                body = json.dumps({
-                    "jsonrpc": "2.0", "id": "painel",
-                    "method": "ListTasks", "params": {"limit": 5},
-                }).encode("utf-8")
-                req2 = urllib.request.Request(
-                    A2A_HEALTH_URL.replace("/health", "/a2a"), data=body,
-                    headers={"Authorization": "Bearer " + token,
-                             "Content-Type": "application/json"})
-                with opener.open(req2, timeout=1.5) as resp:
-                    result = json.loads(resp.read().decode("utf-8"))
-                tasks = (result.get("result") or {}).get("tasks") or []
-                payload["tasks"] = [{
-                    "id": str(t.get("id") or "")[:8],
-                    "state": (t.get("status") or {}).get("state"),
-                    "skill": (t.get("metadata") or {}).get("skill"),
-                    "durationSec": (t.get("metadata") or {}).get(
-                        "durationSec"),
-                    "errorKind": (t.get("metadata") or {}).get("errorKind"),
-                    "diff": (t.get("metadata") or {}).get("diff"),
-                    "toolCards": (t.get("metadata") or {}).get("toolCards") or [],
-                } for t in tasks]
+                    health = json.loads(ler_stream_limitado(
+                        resp, A2A_HEALTH_MAX_BYTES).decode("utf-8"))
         except Exception:  # noqa: BLE001
             health = None  # nunca logar token nem detalhes da requisição
         if isinstance(health, dict) and health.get("status") in ("ok", "degraded"):
@@ -2552,80 +2774,126 @@ class HellaWindow(Adw.ApplicationWindow):
                     "state": str(lt.get("state") or ""),
                     "updated": str(lt.get("updated") or ""),
                 }
-        # Trabalhador honesto: limite/token do OpenCode aparece no log da
-        # missão mais recente; não fingir "online" quando ele não pode rodar.
-        try:
-            logs = sorted(
-                (os.path.join(DATA_DIR, n) for n in os.listdir(DATA_DIR)
-                 if n.startswith("opencode-") and n.endswith(".log")),
-                key=os.path.getmtime, reverse=True)
-            limited = False
-            if logs:
-                with open(logs[0], "r", encoding="utf-8",
-                          errors="ignore") as fh:
-                    tail = fh.read()[-20000:].lower()
-                limited = ("free usage limit" in tail
-                           or "limit reached" in tail
-                           or "sem token" in tail)
-            wi = payload.get("workerInfo") or {}
-            if wi.get("state") in ("sem token/limite", "limited"):
-                limited = True
-            if wi.get("model"):
+            # ListTasks condicional: so paga a 2a requisicao quando
+            # busy/fila, a ultima tarefa mudou, ou o cache passou de
+            # 30s. Falha mantem a timeline em cache, nao apaga.
+            cache = self._agents_tasks_cache
+            cur = a2a.get("current") or {}
+            key = (a2a["busy"], a2a["queued"],
+                   (a2a["last_task"] or {}).get("id"),
+                   (a2a["last_task"] or {}).get("state"),
+                   (a2a["last_task"] or {}).get("updated"),
+                   cur.get("id"))
+            precisa = (a2a["busy"] or a2a["queued"] or key != cache["key"]
+                       or time.time() - cache["at"] >= 30)
+            if precisa and token and opener is not None:
+                try:
+                    body = json.dumps({
+                        "jsonrpc": "2.0", "id": "painel",
+                        "method": "ListTasks", "params": {"limit": 5},
+                    }).encode("utf-8")
+                    req2 = urllib.request.Request(
+                        A2A_HEALTH_URL.replace("/health", "/a2a"), data=body,
+                        headers={"Authorization": "Bearer " + token,
+                                 "Content-Type": "application/json"})
+                    with opener.open(req2, timeout=1.5) as resp:
+                        result = json.loads(ler_stream_limitado(
+                            resp, A2A_LIST_MAX_BYTES).decode("utf-8"))
+                    tasks = (result.get("result") or {}).get("tasks") or []
+                    cache["tasks"] = [{
+                        "id": str(t.get("id") or "")[:8],
+                        "state": (t.get("status") or {}).get("state"),
+                        "skill": (t.get("metadata") or {}).get("skill"),
+                        "durationSec": (t.get("metadata") or {}).get(
+                            "durationSec"),
+                        "errorKind": (t.get("metadata") or {}).get(
+                            "errorKind"),
+                        "diff": (t.get("metadata") or {}).get("diff"),
+                        "toolCards": (t.get("metadata") or {}).get(
+                            "toolCards") or [],
+                    } for t in tasks]
+                    cache["at"] = time.time()
+                    cache["key"] = key
+                except Exception:  # noqa: BLE001
+                    pass  # timeline em cache segue valendo
+            payload["tasks"] = cache["tasks"]
+        # Trabalhador: confia no workerInfo do servidor (quota com TTL
+        # la). Re-derivar "limited" do log aqui, sem TTL, era o
+        # deadlock de 2026-12-28 (log de 21/12 = sem token pra sempre).
+        wi = payload.get("workerInfo") or {}
+        quota = wi.get("quota") or {}
+        if wi.get("model"):
+            payload["workerDetail"] = (
+                f"modelo {wi['model']} "
+                f"(fonte: {wi.get('modelSource') or '?'}) · "
+                f"{wi.get('rotation') or ''}")
+        if quota.get("state") == "limited" or wi.get("state") == "limited":
+            payload["workerState"] = "sem token/limite"
+            payload["worker"] = "OpenCode sem token (limite) — Hella direta"
+            payload["workerDetail"] = (
+                "OpenCode bateu o limite gratuito (sinal fresco do "
+                "servidor); A2A segue online, trabalhador não. "
+                + str(quota.get("detail") or ""))
+        elif payload["a2a"].get("busy"):
+            payload["workerState"] = "trabalhando"
+        elif payload["a2a"].get("online"):
+            payload["workerState"] = "disponível"
+            if quota.get("expired"):
                 payload["workerDetail"] = (
-                    f"modelo {wi['model']} "
-                    f"(fonte: {wi.get('modelSource') or '?'}) · "
-                    f"{wi.get('rotation') or ''}")
-            if limited:
-                payload["workerState"] = "sem token/limite"
-                payload["worker"] = "OpenCode sem token (limite) — Hella direta"
-                payload["workerDetail"] = (
-                    "OpenCode bateu o limite gratuito na última missão; "
-                    "sessão nova curta por missão quando voltar. "
-                    "A2A segue online, trabalhador não.")
-            elif payload["a2a"].get("busy"):
-                payload["workerState"] = "trabalhando"
-            else:
-                payload["workerState"] = "disponível"
-        except Exception:  # noqa: BLE001
-            pass
-        env = dict(os.environ)
-        env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
-        try:
-            out = subprocess.run(
-                ["systemctl", "--user", "list-units", "opencode-hella*",
-                 "--all", "--no-legend", "--plain", "--no-pager"],
-                capture_output=True, text=True, timeout=3, env=env,
-            ).stdout
-            missions = []
-            for line in out.splitlines():
-                parts = line.split(None, 4)
-                if len(parts) < 4:
-                    continue
-                unit = parts[0].replace(".service", "")
-                active, sub = parts[2], parts[3]
-                state = sub if active == "active" else active
-                missions.append({"name": unit, "state": state})
-            payload["missions"] = missions[:3]
-        except Exception:  # noqa: BLE001
-            payload["missions"] = []
-        try:
-            reports = []
-            for name in os.listdir(DATA_DIR):
-                if name.startswith("RELATORIO-") and name.endswith(".md"):
-                    path = os.path.join(DATA_DIR, name)
-                    try:
-                        mtime = os.path.getmtime(path)
-                    except OSError:
+                    "sinal de limite antigo expirou: quota desconhecida, "
+                    "próxima tarefa é a sonda. "
+                    + str(quota.get("detail") or ""))
+        else:
+            payload["workerState"] = "desconhecido"
+        # Missoes/relatorios: cache 30s (listdir/systemctl a cada poll
+        # de 2s era custo sem informacao nova).
+        now = time.time()
+        at, missions = self._agents_missions_cache
+        if now - at >= 30 or payload["a2a"].get("busy"):
+            env = dict(os.environ)
+            env.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
+            try:
+                out = executar_limitado(
+                    ["systemctl", "--user", "list-units", "opencode-hella*",
+                     "--all", "--no-legend", "--plain", "--no-pager"],
+                    256 * 1024, 3, env=env, modo="cabeca",
+                ).stdout.decode("utf-8", "replace")
+                missions = []
+                for line in out.splitlines():
+                    parts = line.split(None, 4)
+                    if len(parts) < 4:
                         continue
-                    reports.append((mtime, name))
-            reports.sort(reverse=True)
-            now = time.time()
-            payload["reports"] = [
-                {"name": name, "age": self._fmt_age(now - mtime)}
-                for mtime, name in reports[:2]
-            ]
-        except Exception:  # noqa: BLE001
-            payload["reports"] = []
+                    unit = parts[0].replace(".service", "")
+                    active, sub = parts[2], parts[3]
+                    state = sub if active == "active" else active
+                    missions.append({"name": unit, "state": state})
+                missions = missions[:3]
+                self._agents_missions_cache = (now, missions)
+            except Exception:  # noqa: BLE001
+                missions = missions or []
+        payload["missions"] = missions
+        at, reports = self._agents_reports_cache
+        if now - at >= 30:
+            try:
+                found = []
+                for name in os.listdir(DATA_DIR):
+                    if name.startswith("RELATORIO-") and name.endswith(".md"):
+                        path = os.path.join(DATA_DIR, name)
+                        try:
+                            mtime = os.path.getmtime(path)
+                        except OSError:
+                            continue
+                        found.append((mtime, name))
+                found.sort(reverse=True)
+                reports = [
+                    {"name": name, "age": self._fmt_age(now - mtime)}
+                    for mtime, name in found[:2]
+                ]
+                self._agents_reports_cache = (now, reports)
+            except Exception:  # noqa: BLE001
+                reports = reports or []
+        payload["reports"] = reports
+        payload["collectedAt"] = time.time()
         return payload
 
     @staticmethod
@@ -2639,44 +2907,74 @@ class HellaWindow(Adw.ApplicationWindow):
             return f"há {seconds // 3600} h"
         return f"há {seconds // 86400} d"
 
-    def _apply_agents(self, payload):
-        # Notificação desktop ao fim de missão/tarefa (deduplicada).
+    def _apply_agents(self, payload, seq=None):
+        delay = 15
         try:
-            lt = (payload.get("a2a") or {}).get("last_task") or {}
-            key = (lt.get("id"), lt.get("state"))
-            if (lt.get("state") in ("completed", "failed", "canceled")
-                    and key != self._last_notified_task
-                    and self._last_notified_task is not None):
-                self._notify_desktop(
-                    "Missão A2A " + str(lt.get("state")),
-                    "Tarefa " + str(lt.get("id") or "")[:8]
-                    + " terminou (" + str(lt.get("state")) + ").")
-            if lt.get("state"):
-                self._last_notified_task = key
-            for m in payload.get("missions") or []:
-                name, st = m.get("name"), m.get("state")
-                prev = self._seen_mission_states.get(name)
-                if prev in ("running", "active") and st in ("failed", "inactive"):
+            if seq is not None and seq <= self._agents_gate.applied:
+                return False  # resultado velho: descarta (finally reagenda)
+            payload = dict(payload or {})
+            payload.setdefault("collectedAt", time.time())
+            a2a = payload.get("a2a") or {}
+            if not self._window_active:
+                delay = 30
+            elif a2a.get("busy") or a2a.get("queued"):
+                delay = 2   # missao real rodando: status vivo
+            elif a2a.get("online"):
+                delay = 8
+            else:
+                delay = 15
+            payload["nextDelaySec"] = delay
+            self._last_agents_payload = payload
+            # Notificação desktop ao fim de missão/tarefa (deduplicada).
+            try:
+                lt = a2a.get("last_task") or {}
+                key = (lt.get("id"), lt.get("state"))
+                if (lt.get("state") in ("completed", "failed", "canceled")
+                        and key != self._last_notified_task
+                        and self._last_notified_task is not None):
                     self._notify_desktop(
-                        "Missão " + str(name) + " terminou",
-                        "Estado final: " + str(st)
-                        + ". Veja o relatório no painel Agentes.")
-                self._seen_mission_states[name] = st
-        except Exception:  # noqa: BLE001
-            pass
-        a2a = payload.get("a2a") or {}
-        sig = (a2a.get("online"), a2a.get("busy"), a2a.get("queued"))
-        if sig != self._last_agent_sig:
-            self._last_agent_sig = sig
-            log(f"agentes: A2A {'online' if a2a.get('online') else 'offline'} "
-                f"(busy={bool(a2a.get('busy'))}, fila={a2a.get('queued', 0)})")
-        enc = json.dumps(payload, ensure_ascii=False)
-        if enc != self._last_agents_json:
-            self._last_agents_json = enc
-            self._ui_js("window.setAgentStatus && "
-                        f"window.setAgentStatus({enc})")
+                        "Missão A2A " + str(lt.get("state")),
+                        "Tarefa " + str(lt.get("id") or "")[:8]
+                        + " terminou (" + str(lt.get("state")) + ").")
+                if lt.get("state"):
+                    self._last_notified_task = key
+                for m in payload.get("missions") or []:
+                    name, st = m.get("name"), m.get("state")
+                    prev = self._seen_mission_states.get(name)
+                    if prev in ("running", "active") and st in ("failed", "inactive"):
+                        self._notify_desktop(
+                            "Missão " + str(name) + " terminou",
+                            "Estado final: " + str(st)
+                            + ". Veja o relatório no painel Agentes.")
+                    self._seen_mission_states[name] = st
+            except Exception:  # noqa: BLE001
+                pass
+            sig = (a2a.get("online"), a2a.get("busy"), a2a.get("queued"))
+            if sig != self._last_agent_sig:
+                self._last_agent_sig = sig
+                log(f"agentes: A2A {'online' if a2a.get('online') else 'offline'} "
+                    f"(busy={bool(a2a.get('busy'))}, fila={a2a.get('queued', 0)})")
+            enc = json.dumps(_core_agents(payload),
+                             ensure_ascii=False)
+            if enc != self._last_agents_json:
+                self._ui_js("window.setAgentStatus && window.setAgentStatus("
+                            + json.dumps(payload, ensure_ascii=False) + ")")
+                # hash so depois do envio sem excecao
+                self._last_agents_json = enc
+            else:
+                self._ui_js("window.setAgentFreshness && "
+                            "window.setAgentFreshness(%r, %r, %r)"
+                            % (payload["collectedAt"], delay,
+                               bool(payload.get("stale"))))
+        except Exception as exc:  # noqa: BLE001
+            self._last_agents_json = None  # proximo poll reenvia tudo
+            log(f"apply agentes falhou (reagenda mesmo assim): {exc}")
+        finally:
+            acao = self._agents_gate.finish(seq)
+            self._schedule("_agents_timer",
+                           0 if acao == "again" else delay,
+                           self._refresh_agents)
         return False
-
 
 class HellaApp(Adw.Application):
     def __init__(self):
@@ -2704,8 +3002,13 @@ def cli_command(argv):
             import base64
             import mimetypes
             path = argv[i + 1]
-            with open(path, "rb") as fh:
-                raw = fh.read()
+            # sem teto aqui, imagem gigante virava base64 + comando.json
+            # gigante e o app lia tudo pra recusar no envio (rodada 40)
+            raw = ler_arquivo_limitado(path, IMAGE_MAX_BYTES)
+            if raw is None:
+                print(f"--attach: imagem grande demais (max. 5 MB): "
+                      f"{path}", file=sys.stderr)
+                return 2
             mime = mimetypes.guess_type(path)[0] or "image/png"
             cmd["image"] = {
                 "name": os.path.basename(path), "type": mime,
